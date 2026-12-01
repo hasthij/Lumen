@@ -499,6 +499,45 @@ impl LayeredSurface {
                             }
                         }
                     }
+                    Item::GradFill { x, y, w, h, radius, ellipse, grad } => {
+                        let stops: Vec<D2D1_GRADIENT_STOP> = grad.stops.iter().map(|(c, o)| D2D1_GRADIENT_STOP { position: o.clamp(0.0, 1.0), color: color(c) }).collect();
+                        let Ok(col) = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { continue };
+                        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+                        let br: Option<ID2D1Brush> = if grad.radial {
+                            let p = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: D2D_POINT_2F { x: cx, y: cy }, gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 }, radiusX: w / 2.0, radiusY: h / 2.0 };
+                            target.CreateRadialGradientBrush(&p, None, &col).ok().map(Into::into)
+                        } else {
+                            let (s, c) = grad.angle.to_radians().sin_cos();
+                            let half = (w * c.abs() + h * s.abs()) / 2.0;
+                            let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: cx - c * half, y: cy - s * half }, endPoint: D2D_POINT_2F { x: cx + c * half, y: cy + s * half } };
+                            target.CreateLinearGradientBrush(&p, None, &col).ok().map(Into::into)
+                        };
+                        if let Some(br) = br {
+                            if *ellipse {
+                                target.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: w / 2.0, radiusY: h / 2.0 }, &br);
+                            } else {
+                                let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: *x, top: *y, right: x + w, bottom: y + h }, radiusX: *radius, radiusY: *radius };
+                                target.FillRoundedRectangle(&rr, &br);
+                            }
+                        }
+                    }
+                    Item::Ellipse { cx, cy, rx, ry, fill, stroke, stroke_width } => {
+                        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: *cx, y: *cy }, radiusX: *rx, radiusY: *ry };
+                        if fill[3] > 0.0 {
+                            brush.SetColor(&color(fill));
+                            target.FillEllipse(&e, &brush);
+                        }
+                        if stroke[3] > 0.0 && *stroke_width > 0.0 {
+                            brush.SetColor(&color(stroke));
+                            target.DrawEllipse(&e, &brush, *stroke_width, None);
+                        }
+                    }
+                    Item::Line { x1, y1, x2, y2, stroke, stroke_width } => {
+                        if stroke[3] > 0.0 && *stroke_width > 0.0 {
+                            brush.SetColor(&color(stroke));
+                            target.DrawLine(D2D_POINT_2F { x: *x1, y: *y1 }, D2D_POINT_2F { x: *x2, y: *y2 }, &brush, *stroke_width, None);
+                        }
+                    }
                     Item::Rect { x, y, w, h, radius, fill, stroke, stroke_width } => {
                         let r = D2D_RECT_F { left: *x, top: *y, right: x + w, bottom: y + h };
                         let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: *radius, radiusY: *radius };

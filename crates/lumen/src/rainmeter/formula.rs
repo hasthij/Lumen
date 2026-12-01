@@ -50,7 +50,70 @@ impl Parser<'_> {
         }
     }
 
+    /// Lowest precedence: `cond ? a : b`.
     fn expr(&mut self) -> Option<f64> {
+        let c = self.or()?;
+        if !self.eat(b'?') {
+            return Some(c);
+        }
+        let a = self.expr()?;
+        if !self.eat(b':') {
+            return None;
+        }
+        let b = self.expr()?;
+        Some(if c != 0.0 { a } else { b })
+    }
+
+    fn two(&mut self, a: u8, b: u8) -> bool {
+        self.ws();
+        let hit = self.s.get(self.i) == Some(&a) && self.s.get(self.i + 1) == Some(&b);
+        if hit {
+            self.i += 2;
+        }
+        hit
+    }
+
+    fn or(&mut self) -> Option<f64> {
+        let mut v = self.and()?;
+        while self.two(b'|', b'|') {
+            let r = self.and()?;
+            v = f64::from(v != 0.0 || r != 0.0);
+        }
+        Some(v)
+    }
+
+    fn and(&mut self) -> Option<f64> {
+        let mut v = self.compare()?;
+        while self.two(b'&', b'&') {
+            let r = self.compare()?;
+            v = f64::from(v != 0.0 && r != 0.0);
+        }
+        Some(v)
+    }
+
+    fn compare(&mut self) -> Option<f64> {
+        let mut v = self.sum()?;
+        loop {
+            let r = if self.two(b'!', b'=') {
+                self.sum().map(|r| v != r)
+            } else if self.two(b'=', b'=') || self.eat(b'=') {
+                self.sum().map(|r| v == r)
+            } else if self.two(b'<', b'=') {
+                self.sum().map(|r| v <= r)
+            } else if self.two(b'>', b'=') {
+                self.sum().map(|r| v >= r)
+            } else if self.eat(b'<') {
+                self.sum().map(|r| v < r)
+            } else if self.eat(b'>') {
+                self.sum().map(|r| v > r)
+            } else {
+                return Some(v);
+            };
+            v = f64::from(r?);
+        }
+    }
+
+    fn sum(&mut self) -> Option<f64> {
         let mut v = self.term()?;
         loop {
             if self.eat(b'+') {
@@ -129,12 +192,14 @@ impl Parser<'_> {
         // function call
         if self.s.get(self.i).is_some_and(|c| c.is_ascii_alphabetic()) {
             let start = self.i;
-            while self.i < self.s.len() && self.s[self.i].is_ascii_alphanumeric() {
+            while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
                 self.i += 1;
             }
-            let name = std::str::from_utf8(&self.s[start..self.i]).ok()?.to_ascii_lowercase();
+            let raw = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+            let name = raw.to_ascii_lowercase();
             if !self.eat(b'(') {
-                return None;
+                // Bare identifier: a measure name.
+                return Some((self.lookup)(raw).unwrap_or(0.0));
             }
             let mut args = Vec::new();
             if !self.eat(b')') {
@@ -215,6 +280,16 @@ mod tests {
         assert_eq!(number("12"), Some(12.0));
         assert_eq!(number("(10*1.3)").map(|v| (v * 10.0).round()), Some(130.0));
         assert_eq!(eval("(1+"), None);
+    }
+
+    #[test]
+    fn comparison_logic_ternary_and_bare_names() {
+        let look = |n: &str| (n == "MeasureMonth").then_some(3.0);
+        assert_eq!(eval_with("(MeasureMonth = 3) ? 6 : 1", &look), Some(6.0));
+        assert_eq!(eval_with("((MeasureMonth = 4) || (MeasureMonth = 3)) ? 1 : 0", &look), Some(1.0));
+        assert_eq!(eval_with("(MeasureMonth-1 = 4) ? 30 : 31", &look), Some(31.0));
+        assert_eq!(eval("1 < 2 && 2 >= 2"), Some(1.0));
+        assert_eq!(eval("1 != 1"), Some(0.0));
     }
 
     #[test]

@@ -36,6 +36,8 @@ const WM_FOREGROUND: u32 = WM_APP + 6;
 pub const WM_MACNOTIF_TEST: u32 = WM_APP + 7;
 /// The Done button of the move bar was clicked.
 pub const WM_MOVE_DONE: u32 = WM_APP + 8;
+/// A skin window got a mouse event; wParam is its hwnd, lParam packs kind, x and y.
+pub const WM_SKIN_MOUSE: u32 = WM_APP + 9;
 /// Tag on the WM_COPYDATA that carries a notification.
 pub const NOTIFY_MAGIC: usize = 0x4C4E_4F54;
 static APP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -361,6 +363,7 @@ impl App {
                 },
             }
         }
+        crate::rainmeter::measure::allow_web(self.cfg.skin_web);
         for c in self.skins.iter_mut() {
             c.set_grid(self.cfg.skin_grid);
         }
@@ -726,6 +729,14 @@ impl App {
                 // Bursts of window events collapse into one check 60 ms later.
                 unsafe {
                     SetTimer(self.hwnd, TIMER_TASKBAR, 60, None);
+                }
+                Some(LRESULT(0))
+            }
+            WM_SKIN_MOUSE => {
+                let h = wp.0 as isize;
+                let (kind, x, y) = ((lp.0 & 0xFF) as u8, ((lp.0 >> 8) & 0xFFFF) as i16 as i32, ((lp.0 >> 24) & 0xFFFF) as i16 as i32);
+                if let Some(c) = self.skins.iter_mut().find(|c| c.hwnd().0 as isize == h) {
+                    c.mouse(kind, x, y);
                 }
                 Some(LRESULT(0))
             }

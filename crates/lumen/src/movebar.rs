@@ -78,7 +78,7 @@ fn build_scene(scale: f32) -> Scene {
             stretch: 1.0,
         },
     ];
-    Scene { items, width: s(BAR_W).ceil() as u32, height: s(BAR_H).ceil() as u32 }
+    Scene { items, width: s(BAR_W).ceil() as u32, height: s(BAR_H).ceil() as u32, ..Default::default() }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

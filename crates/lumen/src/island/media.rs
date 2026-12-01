@@ -474,6 +474,25 @@ fn spotify_audible() -> bool {
     }
 }
 
+/// MediaKey measure commands (`PlayPause`, `NextTrack`, `VolumeUp`, ...): sends the matching key.
+pub fn send_media_key(cmd: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
+    let vk = match cmd.to_ascii_lowercase().as_str() {
+        "playpause" => VK_MEDIA_PLAY_PAUSE,
+        "nexttrack" => VK_MEDIA_NEXT_TRACK,
+        "prevtrack" | "previoustrack" => VK_MEDIA_PREV_TRACK,
+        "stop" => VK_MEDIA_STOP,
+        "volumeup" => VK_VOLUME_UP,
+        "volumedown" => VK_VOLUME_DOWN,
+        "mute" => VK_VOLUME_MUTE,
+        _ => return,
+    };
+    unsafe {
+        keybd_event(vk.0 as u8, 0, Default::default(), 0);
+        keybd_event(vk.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
 /// Global media key: Spotify (and most players) react to it even without a Windows media session.
 fn media_key(c: &Cmd) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK};

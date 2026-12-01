@@ -12,12 +12,14 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 
 use crate::config::ClockConfig;
 use crate::gfx::{font_cache_dir, physical_size, Fonts, LayeredSurface};
-use crate::rainmeter::skin::{Item, Overrides, Scene, Skin};
+use crate::rainmeter::skin::{Hit, Item, Overrides, Scene, Skin};
 use crate::rainmeter::Install;
 
 pub struct Clock {
@@ -37,6 +39,11 @@ pub struct Clock {
     moving: bool,
     /// The last skin read failed; retried on every tick until it works.
     load_failed: bool,
+    /// Mouse regions of the last drawn frame (scene units) and the scale they are drawn at.
+    hits: Vec<Hit>,
+    hit_scale: f32,
+    /// Index into `hits` of the region the pointer is over.
+    over: Option<usize>,
 }
 
 impl Clock {
@@ -64,6 +71,9 @@ impl Clock {
             cfg: cfg.clone(),
             moving: false,
             load_failed: false,
+            hits: Vec::new(),
+            hit_scale: 1.0,
+            over: None,
         };
         clock.reload();
         Ok(clock)
@@ -136,7 +146,7 @@ impl Clock {
         self.moving = on;
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            let ex = if on { ex & !WS_EX_TRANSPARENT.0 } else { ex | WS_EX_TRANSPARENT.0 };
+            let ex = ex & !WS_EX_TRANSPARENT.0;
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
         }
         self.set_flag(FLAG_MOVING, on);
@@ -226,6 +236,7 @@ impl Clock {
         }
         let display = display_scale();
         let scale = display * self.cfg.size.clamp(0.3, 4.0);
+        self.set_hits(&scene, scale);
         let alpha = (self.alpha as f32 * self.cfg.opacity.clamp(0.1, 1.0)).round() as u8;
         let key = format!("{scale}|{alpha}|{}|{}", self.moving, scene_key(&scene));
         if force || key != self.last_key {
@@ -243,6 +254,66 @@ impl Clock {
             }
         }
         self.next_delay()
+    }
+
+    fn set_hits(&mut self, scene: &Scene, scale: f32) {
+        let rects = scene.hits.iter().map(|h| [h.x * scale, h.y * scale, (h.x + h.w) * scale, (h.y + h.h) * scale]).collect();
+        if let Ok(mut r) = hit_rects().lock() {
+            r.insert(self.hwnd.0 as isize, rects);
+        }
+        if self.hits.len() != scene.hits.len() {
+            self.over = None;
+        }
+        self.hits = scene.hits.clone();
+        self.hit_scale = scale;
+    }
+
+    /// A mouse event the window posted: `kind` is one of the `MOUSE_*` codes, x/y client pixels.
+    /// Runs the matching actions of the topmost region under the pointer.
+    pub fn mouse(&mut self, kind: u8, x: i32, y: i32) {
+        let (sx, sy) = (x as f32 / self.hit_scale, y as f32 / self.hit_scale);
+        let under = self.hits.iter().rposition(|h| sx >= h.x && sx < h.x + h.w && sy >= h.y && sy < h.y + h.h);
+        let find = |hits: &[Hit], i: Option<usize>, key: &str| i.and_then(|i| hits.get(i)).and_then(|h| h.actions.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()));
+        let mut todo: Vec<String> = Vec::new();
+        if kind == MOUSE_MOVE || kind == MOUSE_LEAVE {
+            let now = if kind == MOUSE_LEAVE { None } else { under };
+            let old = self.over;
+            if now == old {
+                return;
+            }
+            self.over = now;
+            todo.extend(find(&self.hits, old, "MouseLeaveAction"));
+            todo.extend(find(&self.hits, now, "MouseOverAction"));
+        }
+        let key = match kind {
+            MOUSE_LDOWN => Some("LeftMouseDownAction"),
+            MOUSE_LUP => Some("LeftMouseUpAction"),
+            MOUSE_LDBL => Some("LeftMouseDoubleClickAction"),
+            MOUSE_RUP => Some("RightMouseUpAction"),
+            MOUSE_MUP => Some("MiddleMouseUpAction"),
+            MOUSE_WHEEL_UP => Some("MouseScrollUpAction"),
+            MOUSE_WHEEL_DOWN => Some("MouseScrollDownAction"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            // Without a double-click action the second press counts as a plain click.
+            let hit = find(&self.hits, under, key).or_else(|| if kind == MOUSE_LDBL { find(&self.hits, under, "LeftMouseUpAction") } else { None });
+            todo.extend(hit);
+        }
+        if todo.is_empty() {
+            return;
+        }
+        let now = unsafe { GetLocalTime() };
+        let mut refresh = false;
+        if let Some(skin) = &self.skin {
+            for a in &todo {
+                refresh |= skin.run_actions(a, &now);
+            }
+        }
+        if refresh {
+            self.reload();
+        }
+        self.tick(true);
     }
 
     pub fn has_skin(&self) -> bool {
@@ -375,10 +446,44 @@ fn scene_key(scene: &Scene) -> String {
                 key.push('|');
                 key.push_str(path);
             }
+            // Bars grow and shrink without any text changing.
+            Item::Rect { x, y, w, h, .. } => key.push_str(&format!("|r{x},{y},{w},{h}")),
+            Item::Line { x1, y1, x2, y2, .. } => key.push_str(&format!("|l{x1},{y1},{x2},{y2}")),
             _ => {}
         }
     }
     key
+}
+
+pub const MOUSE_LDOWN: u8 = 0;
+pub const MOUSE_LUP: u8 = 1;
+pub const MOUSE_RUP: u8 = 2;
+pub const MOUSE_MUP: u8 = 3;
+pub const MOUSE_MOVE: u8 = 4;
+pub const MOUSE_LEAVE: u8 = 5;
+pub const MOUSE_WHEEL_UP: u8 = 6;
+pub const MOUSE_WHEEL_DOWN: u8 = 7;
+pub const MOUSE_LDBL: u8 = 8;
+
+type HitMap = std::sync::Mutex<std::collections::HashMap<isize, Vec<[f32; 4]>>>;
+
+/// Mouse regions per skin window in window pixels, read by the stateless wndproc.
+fn hit_rects() -> &'static HitMap {
+    static R: std::sync::OnceLock<HitMap> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+fn over_hit(hwnd: HWND, x: i32, y: i32) -> bool {
+    let (x, y) = (x as f32, y as f32);
+    hit_rects().try_lock().is_ok_and(|r| r.get(&(hwnd.0 as isize)).is_some_and(|v| v.iter().any(|b| x >= b[0] && x < b[2] && y >= b[1] && y < b[3])))
+}
+
+/// Tells the app a mouse event happened; it runs the actions on the main thread.
+unsafe fn post_mouse(hwnd: HWND, kind: u8, x: i32, y: i32) {
+    if let Ok(app) = FindWindowW(w!("LumenApp"), None) {
+        let packed = kind as isize | ((x as i16 as u16 as isize) << 8) | ((y as i16 as u16 as isize) << 24);
+        let _ = PostMessageW(app, crate::app::WM_SKIN_MOUSE, WPARAM(hwnd.0 as usize), LPARAM(packed));
+    }
 }
 
 unsafe fn create_window(pos: POINT) -> Result<HWND> {
@@ -388,11 +493,12 @@ unsafe fn create_window(pos: POINT) -> Result<HWND> {
         lpfnWndProc: Some(wndproc),
         hInstance: instance.into(),
         lpszClassName: w!("LumenClock"),
+        style: CS_DBLCLKS,
         ..Default::default()
     };
     // Registering twice (module toggled off and on) fails harmlessly.
     RegisterClassExW(&class);
-    let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     CreateWindowExW(ex, w!("LumenClock"), w!("Lumen Clock"), WS_POPUP, pos.x, pos.y, 1, 1, None, None, instance, None)
 }
 
@@ -474,7 +580,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // In move mode the whole clock is a drag handle.
         WM_NCHITTEST if flags & FLAG_MOVING != 0 => LRESULT(HTCAPTION as isize),
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_NCHITTEST => {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32 - r.left, ((lp.0 >> 16) & 0xFFFF) as i16 as i32 - r.top);
+            LRESULT(if over_hit(hwnd, x, y) { HTCLIENT as isize } else { HTTRANSPARENT as isize })
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE => {
+            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+            let kind = match msg {
+                WM_LBUTTONDOWN => MOUSE_LDOWN,
+                WM_LBUTTONUP => MOUSE_LUP,
+                WM_RBUTTONUP => MOUSE_RUP,
+                WM_MBUTTONUP => MOUSE_MUP,
+                WM_LBUTTONDBLCLK => MOUSE_LDBL,
+                _ => {
+                    // Ask for WM_MOUSELEAVE so leaving a region can run its leave action.
+                    let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    let _ = TrackMouseEvent(&mut t);
+                    MOUSE_MOVE
+                }
+            };
+            post_mouse(hwnd, kind, x, y);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            post_mouse(hwnd, MOUSE_LEAVE, 0, 0);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+            let _ = ScreenToClient(hwnd, &mut p);
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+            post_mouse(hwnd, if delta > 0 { MOUSE_WHEEL_UP } else { MOUSE_WHEEL_DOWN }, p.x, p.y);
+            LRESULT(0)
+        }
         // Live snapping while a skin is dragged.
         WM_MOVING if flags & FLAG_GRID != 0 => {
             let r = lp.0 as *mut RECT;

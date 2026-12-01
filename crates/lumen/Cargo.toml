@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.6.7"
+version = "0.6.8"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "All-in-one Windows customization: desktop clock, launcher, clear taskbar"
@@ -12,6 +12,8 @@ dev-logs = []
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+mlua = { version = "0.10", features = ["lua51", "vendored"] }
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 
 # The `implement` macro (island drag source) expands to paths under this crate.
@@ -33,6 +35,10 @@ features = [
   "Win32_Foundation",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinHttp",
+  "Win32_Networking_WinSock",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite",

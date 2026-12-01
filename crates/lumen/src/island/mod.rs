@@ -3,7 +3,7 @@
 //! The module is created and dropped by the app, so it costs nothing while turned off.
 
 mod clip;
-mod media;
+pub(crate) mod media;
 mod mixer;
 
 use std::sync::atomic::Ordering;
@@ -527,7 +527,7 @@ impl Items {
 const TILE: f32 = 72.0;
 const TILE_P: f32 = 80.0;
 
-fn open_path(p: &str) {
+pub(crate) fn open_path(p: &str) {
     unsafe {
         ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(p), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }

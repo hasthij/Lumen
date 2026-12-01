@@ -103,7 +103,7 @@ fn build_scene(areas: &[RECT], scale: f32) -> (POINT, Scene) {
         items.push(line(x0, y0 + (h / 2.0).floor(), w, 1.0, strong));
         items.push(Item::Rect { x: x0 + m, y: y0 + m, w: w - 2.0 * m, h: h - 2.0 * m, radius: 0.0, fill: [0.0; 4], stroke: strong, stroke_width: 1.0 });
     }
-    (POINT { x: left, y: top }, Scene { items, width: (right - left) as u32, height: (bottom - top) as u32 })
+    (POINT { x: left, y: top }, Scene { items, width: (right - left) as u32, height: (bottom - top) as u32, ..Default::default() })
 }
 
 #[cfg(test)]

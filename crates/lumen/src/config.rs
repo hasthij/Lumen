@@ -17,6 +17,8 @@ pub struct Config {
     pub skins: Vec<ClockConfig>,
     /// While moving skins, they snap onto a shared grid (with the screen center and edges as stops).
     pub skin_grid: bool,
+    /// Lets skins download web pages (WebParser measures). Off keeps every skin offline.
+    pub skin_web: bool,
     /// The skin last picked in the settings window, so it stays selected next time.
     pub last_skin: String,
     pub launcher: LauncherConfig,
@@ -392,6 +394,7 @@ impl Default for Config {
             clock: ClockConfig::default(),
             skins: Vec::new(),
             skin_grid: true,
+            skin_web: true,
             last_skin: String::new(),
             launcher: LauncherConfig::default(),
             appearance: Appearance::default(),

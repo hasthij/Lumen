@@ -46,6 +46,12 @@ fn main() {
         let out = args.get(i + 1).cloned().unwrap_or_else(|| "clock.bmp".into());
         std::process::exit(snapshot(&out));
     }
+    // `--skin-snapshot <Config\File.ini> <out.bmp>`: render one installed skin, settled.
+    if let Some(i) = args.iter().position(|a| a == "--skin-snapshot") {
+        let rel = args.get(i + 1).cloned().unwrap_or_default();
+        let out = args.get(i + 2).cloned().unwrap_or_else(|| "skin.bmp".into());
+        std::process::exit(skin_snapshot(&rel, &out));
+    }
     if let Some(i) = args.iter().position(|a| a == "--launcher-snapshot") {
         let q = args.get(i + 1).cloned().unwrap_or_default();
         let out = args.get(i + 2).cloned().unwrap_or_else(|| "launcher.bmp".into());
@@ -237,6 +243,13 @@ fn snapshot(out: &str) -> i32 {
     let cfg = config::Config::load();
     let Some(first) = cfg.skins.iter().find(|s| s.enabled) else { return 1 };
     let Ok(mut clock) = clock::Clock::create(first, &cfg.clock.skins_path) else { return 1 };
+    let Some((w, h, px)) = clock.snapshot() else { return 2 };
+    write_bmp(out, w, h, &px)
+}
+
+fn skin_snapshot(rel: &str, out: &str) -> i32 {
+    let cfg = config::ClockConfig { skin: rel.to_string(), ..Default::default() };
+    let Ok(mut clock) = clock::Clock::create(&cfg, "") else { return 1 };
     let Some((w, h, px)) = clock.snapshot() else { return 2 };
     write_bmp(out, w, h, &px)
 }

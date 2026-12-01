@@ -682,7 +682,7 @@ impl MacNotif {
             items.push(Item::Rect { x: px, y: py, w: pw, h: ph, radius: 12.0, fill: [22.0 / 255.0, 24.0 / 255.0, 30.0 / 255.0, 0.85], stroke: [1.0, 1.0, 1.0, 0.16], stroke_width: 1.0 });
             items.push(Item::Text { text: label, style: st, color: [1.0, 1.0, 1.0, 0.8], x: px + 12.0, y: py + (ph - th) / 2.0, stretch: 1.0 });
         }
-        Scene { items, width: scene_w.ceil() as u32, height: scene_h.ceil() as u32 }
+        Scene { items, width: scene_w.ceil() as u32, height: scene_h.ceil() as u32, ..Default::default() }
     }
 
     fn render(&mut self) {

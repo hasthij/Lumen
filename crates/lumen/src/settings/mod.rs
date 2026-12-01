@@ -128,6 +128,7 @@ enum Hit {
     CheckUpdate,
     OpenConfig,
     OpenSkins,
+    ImportSkin,
     WebFallback,
     Animation(&'static str),
     IslandSide(&'static str),
@@ -164,6 +165,7 @@ enum Hit {
     Hour(Option<bool>),
     MoveClock,
     SkinGrid,
+    SkinWeb,
     ResetClock,
     Expand(String),
     SkinToggle(String),
@@ -305,6 +307,25 @@ impl Settings {
             animating: false,
             notice: None,
             page_fade: 1.0,
+        }
+    }
+
+    /// Asks for a `.rmskin` package and unpacks it into the Skins folder.
+    fn import_skin(&mut self) {
+        let Some(pkg) = (unsafe { pick_package(self.hwnd) }) else { return };
+        let root = if self.status.skins_dir.is_empty() {
+            crate::rainmeter::Install::locate().skins.unwrap_or_default()
+        } else {
+            std::path::PathBuf::from(&self.status.skins_dir)
+        };
+        self.notice = Some(match crate::rainmeter::package::install(std::path::Path::new(&pkg), &root) {
+            Ok(i) if i.has_plugins => format!("Imported {} (its plugins can't run in Lumen)", i.name),
+            Ok(i) => format!("Imported {}", i.name),
+            Err(e) => format!("Import failed: {e}"),
+        });
+        self.refresh_library();
+        unsafe {
+            SetTimer(self.hwnd, TIMER_NOTICE, 4000, None);
         }
     }
 
@@ -801,6 +822,10 @@ impl Settings {
                 self.cfg.skin_grid = !self.cfg.skin_grid;
                 self.commit_config();
             }
+            Hit::SkinWeb => {
+                self.cfg.skin_web = !self.cfg.skin_web;
+                self.commit_config();
+            }
             Hit::ResetClock => {
                 if let Some(k) = self.sel_mut() {
                     k.x = None;
@@ -863,6 +888,7 @@ impl Settings {
             Hit::CheckUpdate => crate::app::check_updates(true),
             Hit::OpenLog => open(&crate::log::dir().display().to_string()),
             Hit::OpenConfig => open(&crate::config::path().display().to_string()),
+            Hit::ImportSkin => self.import_skin(),
             Hit::OpenSkins => {
                 if let Some(dir) = crate::rainmeter::Install::locate().skins {
                     open(&dir.display().to_string());
@@ -1476,7 +1502,8 @@ impl Settings {
         let dir = if self.status.skins_dir.is_empty() { "Rainmeter's Skins folder wasn't found".to_string() } else { self.status.skins_dir.clone() };
         self.card(y, 68.0, Some(('\u{E838}', None)), "Skins folder", &dir);
         let x = self.button(RIGHT, y + 34.0, "Open", Hit::OpenSkins);
-        self.button(x - 8.0, y + 34.0, "Refresh", Hit::RefreshSkins);
+        let x = self.button(x - 8.0, y + 34.0, "Refresh", Hit::RefreshSkins);
+        self.button(x - 8.0, y + 34.0, "Import", Hit::ImportSkin);
         y += 72.0 + 20.0;
 
         // ---- library -----------------------------------------------------------------------
@@ -1606,6 +1633,9 @@ impl Settings {
         let moving = self.is_moving(&rel);
         self.card(y, 68.0, Some(('\u{E80A}', None)), "Snap to grid", "Skins lock onto a shared grid, the screen center and the edges while you drag");
         self.toggle(RIGHT, y + 34.0, self.cfg.skin_grid, Hit::SkinGrid, true);
+        y += 72.0;
+        self.card(y, 68.0, Some(('\u{E774}', None)), "Skins can use the internet", "Weather, news and other WebParser measures download pages in the background. Off keeps skins offline");
+        self.toggle(RIGHT, y + 34.0, self.cfg.skin_web, Hit::SkinWeb, true);
         y += 72.0;
         self.card(y, 68.0, Some(('\u{E7C2}', None)), "Move on the desktop", if moving { "Drag the skin on your desktop, then press Done. Other skins can move too" } else { "Lets you drag this skin to a new spot" });
         let x = self.button(RIGHT, y + 34.0, if moving { "Done" } else { "Move" }, Hit::MoveClock);
@@ -2166,4 +2196,26 @@ pub fn snapshot(cfg: &Config, status: Status, page: Page) -> Option<(u32, u32, V
         let _ = DeleteDC(dc);
         Some((w, h, out))
     }
+}
+
+/// Opens a file picker for `.rmskin` packages. `None` when cancelled.
+unsafe fn pick_package(owner: HWND) -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // already initialised is fine
+    let d = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+    let f = [
+        COMDLG_FILTERSPEC { pszName: w!("Rainmeter skin package"), pszSpec: w!("*.rmskin") },
+        COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+    ];
+    let _ = d.SetFileTypes(&f);
+    let _ = d.SetTitle(w!("Import skin"));
+    let _ = d.SetOptions(FOS_FORCEFILESYSTEM);
+    d.Show(owner).ok()?;
+    let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let out = p.to_string().ok();
+    CoTaskMemFree(Some(p.0 as _));
+    out
 }

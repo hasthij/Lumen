@@ -1,7 +1,11 @@
 //! Just enough of Rainmeter to run the user's skins natively.
 
+pub mod audio;
 pub mod formula;
 pub mod ini;
+pub mod measure;
+pub mod package;
+pub mod script;
 pub mod skin;
 pub mod time;
 

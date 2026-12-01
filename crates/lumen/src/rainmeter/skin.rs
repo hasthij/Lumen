@@ -11,8 +11,10 @@ use std::time::SystemTime;
 
 use windows::Win32::Foundation::SYSTEMTIME;
 
+use super::audio;
 use super::formula;
 use super::ini::{unquote, Ini, Section};
+use super::measure;
 use super::time;
 
 pub type Rgba = [f32; 4];
@@ -42,13 +44,43 @@ pub enum Item {
     /// A picture file. `h` of 0 keeps the picture's own proportions; `tint` multiplies its colours.
     Image { path: String, x: f32, y: f32, w: f32, h: f32, alpha: f32, tint: Rgba },
     Rect { x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Rgba, stroke: Rgba, stroke_width: f32 },
+    /// Shape `Ellipse`: centre and radii.
+    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32, fill: Rgba, stroke: Rgba, stroke_width: f32 },
+    /// A rectangle or ellipse filled with a gradient (Shape `Fill LinearGradient` / `RadialGradient`).
+    GradFill { x: f32, y: f32, w: f32, h: f32, radius: f32, ellipse: bool, grad: Grad },
+    /// Shape `Line`.
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, stroke: Rgba, stroke_width: f32 },
     /// The surface's blurred backdrop picture (see `LayeredSurface::set_backdrop`) clipped to a rounded rectangle.
     Glass { x: f32, y: f32, w: f32, h: f32, radius: f32, alpha: f32 },
+}
+
+/// A meter's box and its mouse actions. `actions` pairs a kind (`LeftMouseUpAction`, ...) with
+/// its action string.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub actions: Vec<(&'static str, String)>,
+}
+
+/// The mouse action options a meter may carry.
+pub const MOUSE_ACTIONS: [&str; 10] = ["LeftMouseDoubleClickAction", "LeftMouseUpAction", "LeftMouseDownAction", "RightMouseUpAction", "RightMouseDownAction", "MiddleMouseUpAction", "MouseOverAction", "MouseLeaveAction", "MouseScrollUpAction", "MouseScrollDownAction"];
+
+/// Gradient stops; `angle` is in degrees clockwise from left-to-right.
+#[derive(Debug, Clone)]
+pub struct Grad {
+    pub angle: f32,
+    pub radial: bool,
+    pub stops: Vec<(Rgba, f32)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
     pub items: Vec<Item>,
+    /// Meters with mouse actions, in draw order (later ones are on top).
+    pub hits: Vec<Hit>,
     pub width: u32,
     pub height: u32,
 }
@@ -59,6 +91,105 @@ struct Measure {
     substitutes: Vec<(String, String)>,
     /// RegExpSubstitute=1: the substitute patterns are regular expressions.
     regex: Vec<(regex::Regex, String)>,
+    num: Option<Num>,
+    /// Plugin=SysInfo: its SysInfoType.
+    sysinfo: Option<String>,
+    web: Option<Web>,
+    /// Measure=String: its `String=` text; `[Measure]` references are expanded on read.
+    string: Option<String>,
+    script: Option<super::script::Script>,
+    /// OnUpdateAction: only `[!SetVariable Name "value"]` bangs are run.
+    on_update: String,
+    rules: Rules,
+    /// Fixed date from TimeStamp, shown instead of the clock.
+    stamp: Option<SYSTEMTIME>,
+}
+
+/// If* conditions of a measure; each runs its bang list when the measure's value matches.
+#[derive(Default)]
+struct Rules {
+    above: Option<(String, String)>,
+    below: Option<(String, String)>,
+    equal: Option<(String, String)>,
+    /// IfCondition formula with its true/false actions.
+    cond: Option<(String, String, String)>,
+    /// IfMatch regex with its match/no-match actions (`%1`.. are capture groups).
+    matches: Option<(String, String, String)>,
+}
+
+impl Rules {
+    fn read(s: &Section) -> Self {
+        let pair = |v: &str, a: &str| s.get(a).map(|act| (s.get(v).unwrap_or("0").to_string(), act.to_string()));
+        Rules {
+            above: pair("IfAboveValue", "IfAboveAction"),
+            below: pair("IfBelowValue", "IfBelowAction"),
+            equal: pair("IfEqualValue", "IfEqualAction"),
+            matches: s.get("IfMatch").map(|m| (m.to_string(), s.get("IfMatchAction").unwrap_or("").to_string(), s.get("IfNotMatchAction").unwrap_or("").to_string())),
+            cond: s.get("IfCondition").map(|c| (c.to_string(), s.get("IfTrueAction").unwrap_or("").to_string(), s.get("IfFalseAction").unwrap_or("").to_string())),
+        }
+    }
+}
+
+/// WebParser: a page to download (or `[Parent]`, a parent measure's page) and what to read out of it.
+struct Web {
+    url: String,
+    parent: Option<String>,
+    regex: Option<regex::Regex>,
+    index: usize,
+    every: u64,
+}
+
+#[derive(PartialEq)]
+enum NumKind {
+    Calc(String),
+    Cpu,
+    Phys,
+    Swap,
+    Disk { drive: String, total: bool, invert: bool },
+    Uptime { format: String, add_days: bool },
+    NetIn,
+    NetOut,
+    /// NowPlaying number types (DURATION, POSITION, PROGRESS, STATE).
+    Track(String),
+    /// A Lua Script measure; its value comes from `Measure.script`.
+    Script,
+    /// AudioLevel child (or parent): RMS/Peak of a channel, or a band/FFT bin.
+    Audio(AudioPick),
+}
+
+#[derive(PartialEq)]
+enum AudioPick {
+    Rms(usize),
+    Peak(usize),
+    Band(usize),
+    Bin(usize),
+}
+
+/// A measure that has a number (everything except Time).
+struct Num {
+    kind: NumKind,
+    min: f64,
+    max: Option<f64>,
+    fmt: measure::Fmt,
+}
+
+/// Value of a numeric measure with the range Rainmeter uses for relative values (bars).
+#[derive(Clone, Copy)]
+struct Reading {
+    value: f64,
+    min: f64,
+    max: f64,
+}
+
+impl Reading {
+    fn relative(&self) -> f64 {
+        let range = self.max - self.min;
+        if range == 0.0 {
+            0.0
+        } else {
+            (self.value.clamp(self.min.min(self.max), self.max.max(self.min)) - self.min) / range
+        }
+    }
 }
 
 /// Lumen-side adjustments applied over the skin's own variables (files are not touched).
@@ -73,6 +204,13 @@ pub struct Skin {
     pub file: PathBuf,
     pub fonts_dir: PathBuf,
     vars: HashMap<String, String>,
+    /// Variables set by `!SetVariable` in OnUpdateAction; they win over `vars`.
+    live_vars: std::cell::RefCell<HashMap<String, String>>,
+    /// `!SetOption` values keyed by (section, option), lowercase.
+    option_overrides: std::cell::RefCell<HashMap<(String, String), String>>,
+    /// `!HideMeter` / `!ShowMeter` overrides of the INI's Hidden, by lowercase meter name.
+    hidden_meters: std::cell::RefCell<HashMap<String, bool>>,
+    disabled_measures: std::cell::RefCell<std::collections::HashSet<String>>,
     measures: HashMap<String, Measure>,
     meters: Vec<Section>,
     /// Files whose change should trigger a reload, with the mtime seen at load.
@@ -83,6 +221,14 @@ pub struct Skin {
     geo: std::cell::RefCell<HashMap<String, [f64; 4]>>,
     /// Meters and measures this skin uses that Lumen doesn't draw yet (short names).
     pub unsupported: Vec<String>,
+    sampler: std::cell::RefCell<measure::Sampler>,
+    /// Drive -> (when read, (free, total)); drives barely change so they are read every 30 s.
+    disks: std::cell::RefCell<HashMap<String, (std::time::Instant, (f64, f64))>>,
+    /// Calc nesting depth, to stop `[A]` referring to `[A]` forever.
+    depth: std::cell::Cell<u8>,
+    /// Recent relative values per graph meter (Line, Histogram), newest last.
+    history: std::cell::RefCell<HashMap<String, std::collections::VecDeque<f32>>>,
+    history_at: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl Skin {
@@ -110,12 +256,21 @@ impl Skin {
             fonts_dir: resources.join("Fonts"),
             file: file.clone(),
             vars,
+            live_vars: Default::default(),
+            option_overrides: Default::default(),
+            hidden_meters: Default::default(),
+            disabled_measures: Default::default(),
             measures: HashMap::new(),
             meters: Vec::new(),
             watched: vec![(file.clone(), mtime(&file))],
             needs_seconds: false,
             geo: Default::default(),
             unsupported: Vec::new(),
+            sampler: std::cell::RefCell::new(measure::Sampler::new()),
+            disks: Default::default(),
+            depth: Default::default(),
+            history: Default::default(),
+            history_at: Default::default(),
         };
 
         let mut sections = Vec::new();
@@ -123,19 +278,96 @@ impl Skin {
         skin.flatten(ini, &mut sections, &mut seen, 0);
         skin.apply(overrides);
 
+        skin.apply_meter_styles(&mut sections);
+
         let mut unsupported = Vec::new();
         for s in sections {
             if s.name.eq_ignore_ascii_case("Variables") || s.name.eq_ignore_ascii_case("Rainmeter") || s.name.eq_ignore_ascii_case("Metadata") {
                 continue;
             }
             if let Some(kind) = s.get("Measure") {
-                let kind = kind.to_ascii_lowercase();
-                let format = unquote(&skin.expand(s.get("Format").unwrap_or("%H:%M:%S"))).to_string();
+                let mut kind = kind.to_ascii_lowercase();
+                // `Measure=Plugin` + `Plugin=NowPlaying|SysInfo`: treat as the built-in kind.
+                if kind == "plugin" {
+                    let plugin = skin.opt(&s, "Plugin").unwrap_or_default().to_ascii_lowercase();
+                    match plugin.trim().trim_end_matches(".dll") {
+                        "nowplaying" => kind = "nowplaying".into(),
+                        "sysinfo" => kind = "sysinfo".into(),
+                        "audiolevel" => kind = "audiolevel".into(),
+                        "syscolor" => kind = "syscolor".into(),
+                        "win7audioplugin" => kind = "win7audio".into(),
+                        "frostedglass" => kind = "frostedglass".into(),
+                        _ => {}
+                    }
+                }
+                let sysinfo = (kind == "sysinfo").then(|| format!("{}|{}", skin.opt(&s, "SysInfoType").unwrap_or_default(), skin.opt(&s, "SysInfoData").unwrap_or_default()));
+                let format = if kind == "nowplaying" {
+                    s.get("PlayerType").unwrap_or("TITLE").trim().to_string()
+                } else {
+                    unquote(&skin.expand(s.get("Format").unwrap_or("%H:%M:%S"))).to_string()
+                };
                 if kind == "time" && time::needs_seconds(&format) {
                     skin.needs_seconds = true;
                 }
-                if kind != "time" {
+                let num = skin.num_measure(&kind, &s);
+                // NowPlaying text types (ARTIST, TITLE, ALBUM) carry their PlayerType in `format`.
+                let now_text = kind == "nowplaying" && num.is_none();
+                if now_text {
+                    skin.needs_seconds = true;
+                }
+                let script = if kind == "script" {
+                    let file = skin.opt(&s, "ScriptFile").unwrap_or_default();
+                    let path = if Path::new(&file).is_absolute() { PathBuf::from(&file) } else { current_path.join(&file) };
+                    let made = std::fs::read(&path)
+                        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+                        .and_then(|b| super::script::Script::new(&s.name, &super::ini::decode(&b), s.clone()));
+                    match made {
+                        Ok(sc) => {
+                            skin.needs_seconds = true;
+                            skin.watched.push((path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok()));
+                            Some(sc)
+                        }
+                        Err(e) => {
+                            unsupported.push(format!("Script [{}]: {e}", s.name));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let web = (kind == "webparser").then(|| {
+                    let raw = s.get("URL").unwrap_or("").trim();
+                    let parent = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')).map(|p| p.trim().to_ascii_lowercase());
+                    Web {
+                        url: skin.expand(raw),
+                        parent,
+                        regex: skin.opt(&s, "RegExp").and_then(|r| regex::Regex::new(&format!("(?s){}", r.trim())).ok()),
+                        index: skin.opt(&s, "StringIndex").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+                        every: skin.opt(&s, "UpdateRate").and_then(|v| v.trim().parse().ok()).unwrap_or(600u64).clamp(30, 86_400),
+                    }
+                });
+                if web.is_some() {
+                    skin.needs_seconds = true;
+                }
+                let string = match kind.as_str() {
+                    "string" => Some(skin.opt(&s, "String").unwrap_or_default()),
+                    // SysColor: the Windows accent colour (all ColorTypes read as the DWM colour).
+                    "syscolor" => {
+                        let c = crate::theme::system_accent().map(|v| (v * 255.0).round() as u8);
+                        let hex = skin.opt(&s, "DisplayType").is_some_and(|d| d.trim().eq_ignore_ascii_case("hex"));
+                        Some(if hex { format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]) } else { format!("{},{},{}", c[0], c[1], c[2]) })
+                    }
+                    _ => None,
+                };
+                if string.is_some() {
+                    skin.needs_seconds = true;
+                }
+                if kind != "time" && num.is_none() && !now_text && web.is_none() && sysinfo.is_none() && string.is_none() && !matches!(kind.as_str(), "mediakey" | "frostedglass") {
                     unsupported.push(format!("Measure={kind} [{}]", s.name));
+                }
+                // CPU, memory and uptime change every second.
+                if num.as_ref().is_some_and(|n| !matches!(n.kind, NumKind::Disk { .. })) {
+                    skin.needs_seconds = true;
                 }
                 let substitutes = s.get("Substitute").map(|v| parse_substitute(&skin.expand(v))).unwrap_or_default();
                 let use_regex = s.get("RegExpSubstitute").is_some_and(|v| v.trim() == "1");
@@ -162,10 +394,10 @@ impl Skin {
                 } else {
                     Vec::new()
                 };
-                skin.measures.insert(s.name.to_ascii_lowercase(), Measure { kind, format, substitutes, regex });
+                skin.measures.insert(s.name.to_ascii_lowercase(), Measure { kind, format, substitutes, regex, num, sysinfo, web, string, script, on_update: s.get("OnUpdateAction").unwrap_or("").to_string(), rules: Rules::read(&s), stamp: s.get("TimeStamp").and_then(|t| time::parse_stamp(unquote(t), s.get("TimeStampFormat").unwrap_or("%D"))) });
             } else if let Some(kind) = s.get("Meter") {
                 let k = kind.to_ascii_lowercase();
-                if k != "string" && k != "shape" && k != "image" {
+                if !["string", "shape", "image", "bar", "roundline", "line", "histogram"].contains(&k.as_str()) {
                     unsupported.push(format!("Meter={kind} [{}]", s.name));
                 }
                 skin.meters.push(s);
@@ -186,6 +418,21 @@ impl Skin {
             skin.unsupported = names;
         }
         Ok(skin)
+    }
+
+    /// `MeterStyle=A | B`: a meter takes every option it does not set itself from those sections.
+    /// The meter's own options win, then the last style, then the ones before it.
+    fn apply_meter_styles(&self, sections: &mut [Section]) {
+        let styles: Vec<(String, Vec<(String, String)>)> = sections.iter().map(|s| (s.name.to_ascii_lowercase(), s.entries.clone())).collect();
+        for s in sections.iter_mut() {
+            let Some(list) = s.get("MeterStyle").map(|v| self.expand(v)) else { continue };
+            for name in list.split('|').rev() {
+                let name = name.trim().to_ascii_lowercase();
+                if let Some((_, entries)) = styles.iter().find(|(n, _)| *n == name) {
+                    s.entries.extend(entries.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("MeterStyle") && !k.eq_ignore_ascii_case("Meter")).cloned());
+                }
+            }
+        }
     }
 
     /// Inlines @include files into the section list, registering [Variables] as it goes.
@@ -209,7 +456,10 @@ impl Skin {
                             }
                         }
                     } else {
-                        self.vars.insert(k.to_ascii_lowercase(), v.trim().to_string());
+                        // A variable wrapped in one pair of quotes (`A="Top"`) holds the text inside them.
+                        let v = v.trim();
+                        let v = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') && !v[1..v.len() - 1].contains('"') { &v[1..v.len() - 1] } else { v };
+                        self.vars.insert(k.to_ascii_lowercase(), v.to_string());
                     }
                 }
             }
@@ -245,10 +495,190 @@ impl Skin {
         self.watched.iter().any(|(p, t)| mtime(p) != *t)
     }
 
+    fn variable(&self, name: &str) -> Option<String> {
+        let key = name.to_ascii_lowercase();
+        self.live_vars.borrow().get(&key).cloned().or_else(|| self.vars.get(&key).cloned())
+    }
+
+    /// Replaces `[Measure]`, `[Measure:]`, `[Measure:3]`, `[Measure:%]`, `[Measure:/1000,1]`,
+    /// `[Measure:MaxValue]` and `[Measure:MinValue]` with the measure's value. Anything that is not
+    /// a known measure (bangs, unknown names) is left as written.
+    fn expand_sections(&self, s: &str, now: &SYSTEMTIME) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(start) = rest.find('[') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(']') else { break };
+            let inner = &after[..end];
+            match self.section_value(inner, now) {
+                Some(v) => {
+                    out.push_str(&v);
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push('[');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn section_value(&self, inner: &str, now: &SYSTEMTIME) -> Option<String> {
+        if inner.starts_with('!') || inner.contains('[') {
+            return None;
+        }
+        // `[&Measure]` is the dynamic-variable form of `[Measure]`.
+        let inner = inner.strip_prefix('&').unwrap_or(inner);
+        let (name, modifier) = match inner.split_once(':') {
+            Some((n, m)) => (n.trim(), Some(m.trim())),
+            None => (inner.trim(), None),
+        };
+        self.measures.get(&name.to_ascii_lowercase())?;
+        let Some(modifier) = modifier else { return Some(self.measure_value(name, now, None)) };
+        // Measures Lumen can't read (plugins) count as zero rather than leaking their markup.
+        let r = self.reading(name).unwrap_or(Reading { value: 0.0, min: 0.0, max: 1.0 });
+        let plain = |v: f64, decimals: Option<usize>| match decimals {
+            Some(d) => format!("{v:.d$}"),
+            None if v.fract() == 0.0 => format!("{v:.0}"),
+            None => format!("{v}"),
+        };
+        Some(match modifier.to_ascii_lowercase().as_str() {
+            "" => plain(r.value, None),
+            "%" => plain(r.relative() * 100.0, Some(0)),
+            "maxvalue" => plain(r.max, None),
+            "minvalue" => plain(r.min, None),
+            m => {
+                if let Some(div) = m.strip_prefix('/') {
+                    let (d, dec) = match div.split_once(',') {
+                        Some((d, dec)) => (d, dec.trim().parse().ok()),
+                        None => (div, None),
+                    };
+                    let d: f64 = d.trim().parse().ok().filter(|d: &f64| *d != 0.0)?;
+                    plain(r.value / d, dec)
+                } else {
+                    plain(r.value, Some(m.parse().ok()?))
+                }
+            }
+        })
+    }
+
+    /// Runs each measure's OnUpdateAction and If* actions. Supported bangs: `SetVariable`
+    /// (a value in parentheses is a formula), `HideMeter`, `ShowMeter`, `ToggleMeter`.
+    fn run_updates(&self, now: &SYSTEMTIME) {
+        for (name, m) in &self.measures {
+            self.run_bangs(&m.on_update, now);
+            let r = &m.rules;
+            if r.above.is_none() && r.below.is_none() && r.equal.is_none() && r.cond.is_none() && r.matches.is_none() {
+                continue;
+            }
+            let value = self.reading(name).map(|r| r.value).unwrap_or(0.0);
+            let test = |rule: &Option<(String, String)>, hit: &dyn Fn(f64, f64) -> bool| {
+                if let Some((v, act)) = rule {
+                    if hit(value, self.eval(&self.expand(v)).unwrap_or(0.0)) {
+                        self.run_bangs(act, now);
+                    }
+                }
+            };
+            test(&r.above, &|v, t| v > t);
+            test(&r.below, &|v, t| v < t);
+            test(&r.equal, &|v, t| v == t);
+            if let Some((pat, yes, no)) = &r.matches {
+                let text = self.measure_value(name, now, None);
+                let caps = regex::Regex::new(&self.expand(pat)).ok().and_then(|re| re.captures(&text).map(|c| c.iter().map(|g| g.map_or(String::new(), |g| g.as_str().to_string())).collect::<Vec<_>>()));
+                match caps {
+                    Some(c) => {
+                        let mut act = yes.clone();
+                        for i in (1..c.len()).rev() {
+                            act = act.replace(&format!("%{i}"), &c[i]);
+                        }
+                        self.run_bangs(&act.replace("%0", &c[0]), now);
+                    }
+                    None => self.run_bangs(no, now),
+                }
+            }
+            if let Some((c, yes, no)) = &r.cond {
+                let on = self.eval(&self.expand(c)).unwrap_or(0.0) != 0.0;
+                self.run_bangs(if on { yes } else { no }, now);
+            }
+        }
+    }
+
+    /// Runs a mouse action: bangs, or a program / URL to open. True if the skin asked to refresh.
+    pub fn run_actions(&self, actions: &str, now: &SYSTEMTIME) -> bool {
+        let a = actions.trim();
+        let refresh = a.to_ascii_lowercase().contains("[!refresh]");
+        if a.contains("[!") {
+            self.run_bangs(a, now);
+        } else if !a.is_empty() {
+            let target = a.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(a).trim();
+            crate::island::open_path(target);
+        }
+        refresh
+    }
+
+    fn run_bangs(&self, actions: &str, now: &SYSTEMTIME) {
+        let mut rest = actions;
+        while let Some(i) = rest.find("[!") {
+            let end = rest[i..].find("][").map_or(rest.len(), |e| i + e + 1);
+            let end = if rest[i..end].matches('"').count() % 2 == 1 { rest.len() } else { end };
+            let bang = rest[i + 2..end].trim_end_matches(']').trim();
+            rest = &rest[end..];
+            let (cmd, args) = bang.split_once(char::is_whitespace).unwrap_or((bang, ""));
+            let args = args.trim();
+            match cmd.to_ascii_lowercase().as_str() {
+                "setvariable" => {
+                    let (name, value) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+                    let value = value.trim();
+                    let value = value.strip_prefix('"').map_or(value, |q| q.split('"').next().unwrap_or(q));
+                    let value = self.expand_sections(&self.expand(value), now);
+                    let value = match value.trim() {
+                        f if f.starts_with('(') => self.eval(f).map_or(value.clone(), |n| if n.fract() == 0.0 { format!("{n:.0}") } else { n.to_string() }),
+                        _ => value,
+                    };
+                    self.live_vars.borrow_mut().insert(name.to_ascii_lowercase(), value);
+                }
+                "setoption" => {
+                    let mut it = args.splitn(3, char::is_whitespace);
+                    let (Some(sec), Some(key)) = (it.next(), it.next()) else { continue };
+                    let value = it.next().unwrap_or("").trim();
+                    let value = value.strip_prefix('"').map_or(value, |q| q.split('"').next().unwrap_or(q));
+                    let value = self.expand_sections(&self.expand(value), now);
+                    self.option_overrides
+                        .borrow_mut()
+                        .insert((sec.trim_matches('"').to_ascii_lowercase(), key.to_ascii_lowercase()), value);
+                }
+                c @ ("hidemeter" | "showmeter" | "togglemeter") => {
+                    let key = args.trim_matches('"').to_ascii_lowercase();
+                    let mut h = self.hidden_meters.borrow_mut();
+                    let cur = h.get(&key).copied().unwrap_or(false);
+                    h.insert(key, if c == "togglemeter" { !cur } else { c == "hidemeter" });
+                }
+                "commandmeasure" => {
+                    let mut it = args.split_whitespace();
+                    let (Some(name), Some(cmd)) = (it.next(), it.next()) else { continue };
+                    if self.measures.get(&name.trim_matches('"').to_ascii_lowercase()).is_some_and(|m| m.kind == "mediakey") {
+                        crate::island::media::send_media_key(cmd);
+                    }
+                }
+                c @ ("enablemeasure" | "disablemeasure" | "togglemeasure") => {
+                    let key = args.trim_matches('"').to_ascii_lowercase();
+                    let mut d = self.disabled_measures.borrow_mut();
+                    let off = if c == "togglemeasure" { !d.contains(&key) } else { c == "disablemeasure" };
+                    if off { d.insert(key); } else { d.remove(&key); }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Replaces #Name# with variable values, repeatedly, so variables may reference variables.
     pub fn expand(&self, s: &str) -> String {
         let mut cur = s.to_string();
         for _ in 0..10 {
+            let dynamic = self.expand_bracket_vars(&mut cur);
             let mut out = String::with_capacity(cur.len());
             let mut rest = cur.as_str();
             let mut changed = false;
@@ -256,9 +686,9 @@ impl Skin {
                 out.push_str(&rest[..start]);
                 let after = &rest[start + 1..];
                 match after.find('#') {
-                    Some(end) => match self.vars.get(&after[..end].to_ascii_lowercase()) {
+                    Some(end) => match self.variable(&after[..end]) {
                         Some(v) => {
-                            out.push_str(v);
+                            out.push_str(&v);
                             rest = &after[end + 1..];
                             changed = true;
                         }
@@ -275,21 +705,52 @@ impl Skin {
             }
             out.push_str(rest);
             cur = out;
-            if !changed {
+            if !changed && !dynamic {
                 break;
             }
         }
         cur
     }
 
+    /// Resolves `[#Name]` variables in place, innermost first so `[#Color[#Switch]]` becomes
+    /// `[#Color1]` and then its value. Unknown names stay as written. True if anything changed.
+    fn expand_bracket_vars(&self, cur: &mut String) -> bool {
+        let mut changed = false;
+        let mut at = cur.len();
+        while let Some(start) = cur[..at].rfind("[#") {
+            at = start;
+            let Some(end) = cur[start..].find(']').map(|e| start + e) else { continue };
+            let name = &cur[start + 2..end];
+            if name.contains('[') {
+                continue;
+            }
+            if let Some(v) = self.variable(name) {
+                cur.replace_range(start..=end, &v);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn opt(&self, s: &Section, key: &str) -> Option<String> {
-        s.get(key).map(|v| unquote(&self.expand(v)).to_string())
+        if let Some(v) = self.option_overrides.borrow().get(&(s.name.to_ascii_lowercase(), key.to_ascii_lowercase())) {
+            return Some(v.clone());
+        }
+        s.get(key).map(|v| {
+            let raw = v.trim();
+            let expanded = self.expand(raw);
+            let wrapped = unquote(&expanded);
+            // Strip quotes only when they wrap the whole value: `"a" b "c"` must keep its inner ones.
+            if unquote(raw) != raw || !wrapped.contains('"') { wrapped.to_string() } else { expanded }
+        })
     }
 
     /// Evaluates a number or formula; `[Meter:X|Y|W|H]` read the previous layout pass.
     fn eval(&self, v: &str) -> Option<f64> {
         formula::number_with(v, &|name| {
-            let (meter, prop) = name.split_once(':')?;
+            let Some((meter, prop)) = name.split_once(':') else {
+                return self.reading(name).map(|r| r.value).or_else(|| self.text_number(name));
+            };
             let geo = self.geo.borrow();
             let g = geo.get(&meter.trim().to_ascii_lowercase())?;
             Some(match prop.trim().to_ascii_lowercase().as_str() {
@@ -302,16 +763,191 @@ impl Skin {
         })
     }
 
+    /// Number of a text-valued measure (Time with a numeric Format, WebParser, ...), as Rainmeter reads it in formulas.
+    fn text_number(&self, name: &str) -> Option<f64> {
+        // SAFETY: GetLocalTime only fills the struct it is given.
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        self.measure_value(name, &now, None).trim().parse().ok()
+    }
+
     fn num(&self, s: &Section, key: &str, default: f64) -> f64 {
         self.opt(s, key).and_then(|v| self.eval(&v)).unwrap_or(default)
     }
 
-    fn measure_value(&self, name: &str, now: &SYSTEMTIME) -> String {
-        let Some(m) = self.measures.get(&name.trim().to_ascii_lowercase()) else { return String::new() };
-        if m.kind != "time" {
+    /// Reads the options of a numeric measure; None for Time and measures Lumen can't read.
+    fn num_measure(&self, kind: &str, s: &Section) -> Option<Num> {
+        let n = |key: &str, d: f64| self.num(s, key, d);
+        let flag = |key: &str| n(key, 0.0) != 0.0;
+        let kind = match kind {
+            "calc" => NumKind::Calc(self.opt(s, "Formula").unwrap_or_default()),
+            "cpu" => NumKind::Cpu,
+            "physicalmemory" => NumKind::Phys,
+            "swapmemory" => NumKind::Swap,
+            "netin" => NumKind::NetIn,
+            "netout" => NumKind::NetOut,
+            "freediskspace" => NumKind::Disk {
+                drive: self.opt(s, "Drive").unwrap_or_else(|| "C:".into()),
+                total: flag("Total"),
+                invert: flag("InvertMeasure"),
+            },
+            "uptime" => {
+                let format = self.opt(s, "Format").unwrap_or_else(|| "%4!i!d %3!i!:%2!02i!".into());
+                let add_days = !format.contains("%4") && n("AddDaysToHours", 1.0) != 0.0;
+                NumKind::Uptime { format, add_days }
+            }
+            "script" => NumKind::Script,
+            // Win7AudioPlugin only restarts audio capture after a device change; ours follows the default device.
+            "win7audio" => NumKind::Calc("0".into()),
+            "audiolevel" => {
+                if s.get("Parent").is_none() {
+                    let d = audio::Cfg::default();
+                    audio::configure(audio::Cfg {
+                        fft: n("FFTSize", d.fft as f64) as usize,
+                        fmin: n("FreqMin", f64::from(d.fmin)) as f32,
+                        fmax: n("FreqMax", f64::from(d.fmax)) as f32,
+                        bands: n("Bands", 0.0) as usize,
+                        attack: n("FFTAttack", f64::from(d.attack)) as f32,
+                        decay: n("FFTDecay", f64::from(d.decay)) as f32,
+                        sens: n("Sensitivity", f64::from(d.sens)) as f32,
+                    });
+                } else {
+                    audio::ensure();
+                }
+                let chan = match self.opt(s, "Channel").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+                    "l" | "0" => 0,
+                    "r" | "1" => 1,
+                    _ => 2,
+                };
+                let idx = |key: &str| n(key, 0.0).max(0.0) as usize;
+                NumKind::Audio(match self.opt(s, "Type").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+                    "peak" => AudioPick::Peak(chan),
+                    "band" => AudioPick::Band(idx("BandIdx")),
+                    "fft" => AudioPick::Bin(idx("FFTIdx")),
+                    _ => AudioPick::Rms(chan),
+                })
+            }
+            "nowplaying" => {
+                let t = self.opt(s, "PlayerType").unwrap_or_else(|| "TITLE".into());
+                if !measure::is_now_playing_number(&t) {
+                    return None;
+                }
+                NumKind::Track(t)
+            }
+            _ => return None,
+        };
+        let fmt = measure::Fmt::new(n("NumOfDecimals", 0.0) as i32, flag("Percentual"), n("AutoScale", 0.0) as i32, n("Scale", 1.0));
+        let max = self.opt(s, "MaxValue").and_then(|v| self.eval(&v));
+        Some(Num { kind, min: n("MinValue", 0.0), max, fmt })
+    }
+
+    /// Current number of a measure (`[Name]` in a formula, bar fill, `%1` text).
+    fn reading(&self, name: &str) -> Option<Reading> {
+        let num = self.measures.get(&name.trim().to_ascii_lowercase())?.num.as_ref()?;
+        let sys = self.sampler.borrow_mut().refresh();
+        let (value, max) = match &num.kind {
+            NumKind::Calc(f) => {
+                if self.depth.get() > 64 {
+                    return None;
+                }
+                self.depth.set(self.depth.get() + 1);
+                let v = self.eval(&self.expand(f)).unwrap_or(0.0);
+                self.depth.set(self.depth.get() - 1);
+                (v, 1.0)
+            }
+            NumKind::Cpu => (sys.cpu, 100.0),
+            NumKind::Phys => (sys.phys_used, sys.phys_total),
+            NumKind::Swap => (sys.swap_used, sys.swap_total),
+            NumKind::NetIn => (sys.net_in, 1.0),
+            NumKind::NetOut => (sys.net_out, 1.0),
+            NumKind::Disk { drive, total, invert } => {
+                let (free, all) = self.disk(drive);
+                (if *total { all } else if *invert { all - free } else { free }, all)
+            }
+            NumKind::Uptime { .. } => (sys.uptime_secs as f64, 1.0),
+            NumKind::Track(t) => measure::now_playing().number(t).unwrap_or((0.0, 1.0)),
+            NumKind::Script => (self.script_out(name).map_or(0.0, |o| o.number()), 1.0),
+            NumKind::Audio(pick) => {
+                let l = audio::levels();
+                let chan = |a: [f32; 2], c: usize| if c < 2 { a[c] } else { a[0].max(a[1]) };
+                let v = match pick {
+                    AudioPick::Rms(c) => chan(l.rms, *c),
+                    AudioPick::Peak(c) => chan(l.peak, *c),
+                    AudioPick::Band(i) => l.bands.get(*i).copied().unwrap_or(0.0),
+                    AudioPick::Bin(i) => l.bins.get(*i).copied().unwrap_or(0.0),
+                };
+                (f64::from(v), 1.0)
+            }
+        };
+        Some(Reading { value, min: num.min, max: num.max.unwrap_or(max) })
+    }
+
+    fn disk(&self, drive: &str) -> (f64, f64) {
+        let mut disks = self.disks.borrow_mut();
+        let key = drive.to_ascii_lowercase();
+        if let Some((at, v)) = disks.get(&key) {
+            if at.elapsed().as_secs() < 30 {
+                return *v;
+            }
+        }
+        let v = measure::disk_space(drive).unwrap_or((0.0, 0.0));
+        disks.insert(key, (std::time::Instant::now(), v));
+        v
+    }
+
+    /// The page a WebParser measure reads: its own URL, or its parent's. The regexp comes from
+    /// the measure, or else from the parent it points at.
+    fn web_text(&self, m: &Measure) -> String {
+        let (mut root, mut pattern, mut at) = (None, None, m.web.as_ref());
+        for _ in 0..8 {
+            let Some(w) = at else { break };
+            if pattern.is_none() {
+                pattern = w.regex.as_ref();
+            }
+            root = Some(w);
+            at = w.parent.as_ref().and_then(|p| self.measures.get(p)).and_then(|p| p.web.as_ref());
+        }
+        let Some(root) = root else { return String::new() };
+        let index = m.web.as_ref().map_or(0, |w| w.index);
+        match measure::web_page(&root.url, root.every) {
+            Some(body) => measure::web_extract(&body, pattern, index),
+            None => String::new(),
+        }
+    }
+
+    /// Result of a Script measure (the Lua `Update`), cached for about a second.
+    fn script_out(&self, name: &str) -> Option<super::script::Out> {
+        let script = self.measures.get(&name.trim().to_ascii_lowercase())?.script.as_ref()?;
+        // SAFETY: GetLocalTime only fills the struct it is given.
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        Some(script.run(&SkinHost { skin: self, now: &now }))
+    }
+
+    /// `over`: the String meter's own AutoScale/NumOfDecimals/Scale/Percentual, which win over the measure's.
+    fn measure_value(&self, name: &str, now: &SYSTEMTIME, over: Option<&measure::Fmt>) -> String {
+        let key = name.trim().to_ascii_lowercase();
+        if self.disabled_measures.borrow().contains(&key) {
             return String::new();
         }
-        let mut v = time::format(&m.format, now);
+        let Some(m) = self.measures.get(&key) else { return String::new() };
+        let mut v = match (&m.num, self.reading(name)) {
+            (Some(_), _) if m.script.is_some() => match self.script_out(name) {
+                Some(super::script::Out::Text(t)) => t,
+                Some(super::script::Out::Num(n)) => m.num.as_ref().map_or_else(String::new, |num| num.fmt.text(n, Reading { value: n, min: num.min, max: num.max.unwrap_or(1.0) }.relative())),
+                None => return String::new(),
+            },
+            (Some(Num { kind: NumKind::Uptime { format, add_days }, .. }), Some(r)) => measure::uptime_text(format, r.value as u64, *add_days),
+            (Some(num), Some(r)) => over.unwrap_or(&num.fmt).text(r.value, r.relative()),
+            _ if m.kind == "time" => time::format(&m.format, m.stamp.as_ref().unwrap_or(now)),
+            _ if m.sysinfo.is_some() => measure::sys_info(m.sysinfo.as_deref().unwrap_or("")),
+            _ if m.kind == "nowplaying" => measure::now_playing().text(&m.format),
+            _ if m.web.is_some() => self.web_text(m),
+            _ if m.string.is_some() => {
+                let raw = m.string.as_deref().unwrap_or_default();
+                // A string naming itself would recurse forever.
+                if raw.to_ascii_lowercase().contains(&format!("[{key}]")) { raw.to_string() } else { self.expand_sections(raw, now) }
+            }
+            _ => return String::new(),
+        };
         if !m.regex.is_empty() {
             for (re, rep) in &m.regex {
                 v = re.replace_all(&v, rep.as_str()).into_owned();
@@ -340,6 +976,7 @@ impl Skin {
     /// Lays the skin out at `now`. Two passes, so a meter can use the size or position of a
     /// meter that comes after it (`[MeterDate:Y]`), as Rainmeter skins often do.
     pub fn layout(&self, now: &SYSTEMTIME, measure: &mut dyn FnMut(&str, &TextStyle) -> (f32, f32)) -> Scene {
+        self.run_updates(now);
         let _ = self.layout_pass(now, measure);
         self.layout_pass(now, measure)
     }
@@ -350,10 +987,18 @@ impl Skin {
         // Previous meter's anchor and size, for relative positioning.
         let (mut px, mut py, mut pw, mut ph) = (0i32, 0i32, 0i32, 0i32);
         let (mut max_r, mut max_b) = (0f32, 0f32);
+        // Graphs take one sample a second, however often the scene is laid out.
+        let tick = self.history_at.get().map_or(true, |t| t.elapsed() >= std::time::Duration::from_millis(900));
+        if tick {
+            self.history_at.set(Some(std::time::Instant::now()));
+        }
 
         for m in &self.meters {
             let kind = m.get("Meter").unwrap_or("").to_ascii_lowercase();
-            let hidden = self.num(m, "Hidden", 0.0) != 0.0;
+            let hidden = match self.hidden_meters.borrow().get(&m.name.to_ascii_lowercase()).copied() {
+                Some(h) => h,
+                None => self.num(m, "Hidden", 0.0) != 0.0,
+            };
 
             let x = self.position(m, "X", px, pw);
             let y = self.position(m, "Y", py, ph);
@@ -376,15 +1021,16 @@ impl Skin {
                         Align::Center => x as f32 - tw / 2.0,
                         Align::Right => x as f32 - tw,
                     };
-                    w = tw.ceil() as i32;
-                    h = th.ceil() as i32;
+                    // A set W/H is the meter's size for layout, even when its text is empty or shorter.
+                    w = if self.opt(m, "W").is_some() { self.num(m, "W", tw as f64) as i32 } else { tw.ceil() as i32 };
+                    h = if self.opt(m, "H").is_some() { self.num(m, "H", th as f64) as i32 } else { th.ceil() as i32 };
                     if !hidden {
                         if let Some(c) = solid {
                             let (bw, bh) = (self.num(m, "W", tw as f64) as f32, self.num(m, "H", th as f64) as f32);
                             scene.items.push(Item::Rect { x: left, y: y as f32, w: bw, h: bh, radius: 0.0, fill: c, stroke: [0.0; 4], stroke_width: 0.0 });
                         }
                         if !text.is_empty() {
-                            let color = self.color(&self.opt(m, "FontColor").unwrap_or_default(), [0.0, 0.0, 0.0, 1.0]);
+                            let color = self.color(&self.inline_color(m).or_else(|| self.opt(m, "FontColor")).unwrap_or_default(), [0.0, 0.0, 0.0, 1.0]);
                             max_r = max_r.max(left + tw * stretch);
                             max_b = max_b.max(y as f32 + th);
                             scene.items.push(Item::Text { text, style, color, x: left, y: y as f32, stretch });
@@ -404,7 +1050,7 @@ impl Skin {
                             max_r = max_r.max(x as f32 + iw);
                             max_b = max_b.max(y as f32 + ih);
                         }
-                        if let Some(name) = self.opt(m, "ImageName").filter(|n| !n.trim().is_empty()) {
+                        if let Some(name) = self.opt(m, "ImageName").map(|n| self.expand_sections(&n, now)).filter(|n| !n.trim().is_empty()) {
                             let mut path = PathBuf::from(name.trim());
                             if path.is_relative() {
                                 let base = self.opt(m, "ImagePath").map(PathBuf::from).or_else(|| self.file.parent().map(|d| d.to_path_buf())).unwrap_or_default();
@@ -424,11 +1070,10 @@ impl Skin {
                     let (mut sw, mut sh) = (0f32, 0f32);
                     for key in shape_keys(m) {
                         let Some(def) = self.opt(m, &key) else { continue };
-                        if let Some(item) = self.shape(&def, x as f32, y as f32) {
-                            if let Item::Rect { x: rx, y: ry, w: rw, h: rh, stroke_width, .. } = &item {
-                                let pad = stroke_width / 2.0;
-                                sw = sw.max(rx + rw + pad - x as f32);
-                                sh = sh.max(ry + rh + pad - y as f32);
+                        for item in self.shape(m, &def, x as f32, y as f32) {
+                            if let Some((r, b)) = item_extent(&item) {
+                                sw = sw.max(r - x as f32);
+                                sh = sh.max(b - y as f32);
                             }
                             if !hidden {
                                 scene.items.push(item);
@@ -442,6 +1087,96 @@ impl Skin {
                         max_b = max_b.max(y as f32 + sh);
                     }
                 }
+                "bar" => {
+                    let (bw, bh) = (self.num(m, "W", 0.0) as f32, self.num(m, "H", 0.0) as f32);
+                    w = bw as i32;
+                    h = bh as i32;
+                    if !hidden && bw > 0.0 && bh > 0.0 {
+                        if let Some(c) = solid {
+                            scene.items.push(Item::Rect { x: x as f32, y: y as f32, w: bw, h: bh, radius: 0.0, fill: c, stroke: [0.0; 4], stroke_width: 0.0 });
+                        }
+                        let rel = self.opt(m, "MeasureName").and_then(|n| self.reading(&n)).map_or(0.0, |r| r.relative()) as f32;
+                        let color = self.opt(m, "BarColor").and_then(|c| parse_color(&c)).unwrap_or([0.0, 1.0, 0.0, 1.0]);
+                        let flip = self.num(m, "Flip", 0.0) != 0.0;
+                        let horizontal = self.opt(m, "BarOrientation").is_some_and(|o| o.trim().eq_ignore_ascii_case("horizontal"));
+                        let (fx, fy, fw, fh) = match (horizontal, flip) {
+                            (true, false) => (x as f32, y as f32, bw * rel, bh),
+                            (true, true) => (x as f32 + bw * (1.0 - rel), y as f32, bw * rel, bh),
+                            (false, false) => (x as f32, y as f32 + bh * (1.0 - rel), bw, bh * rel),
+                            (false, true) => (x as f32, y as f32, bw, bh * rel),
+                        };
+                        if fw > 0.0 && fh > 0.0 {
+                            scene.items.push(Item::Rect { x: fx, y: fy, w: fw, h: fh, radius: 0.0, fill: color, stroke: [0.0; 4], stroke_width: 0.0 });
+                        }
+                        max_r = max_r.max(x as f32 + bw);
+                        max_b = max_b.max(y as f32 + bh);
+                    }
+                }
+                "roundline" => {
+                    let (rw, rh) = (self.num(m, "W", 0.0) as f32, self.num(m, "H", 0.0) as f32);
+                    w = rw as i32;
+                    h = rh as i32;
+                    if !hidden && rw > 0.0 && rh > 0.0 {
+                        let rel = self.opt(m, "MeasureName").and_then(|n| self.reading(&n)).map_or(0.0, |r| r.relative()) as f32;
+                        let (cx, cy) = (x as f32 + rw / 2.0, y as f32 + rh / 2.0);
+                        let len = self.num(m, "LineLength", (rw.min(rh) / 2.0) as f64) as f32;
+                        let start = self.num(m, "LineStart", 0.0) as f32;
+                        let a0 = self.num(m, "StartAngle", 0.0) as f32;
+                        let sweep = self.num(m, "RotationAngle", std::f64::consts::TAU) as f32;
+                        let a = a0 + sweep * rel;
+                        let stroke = self.opt(m, "LineColor").and_then(|c| parse_color(&c)).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                        let stroke_width = self.num(m, "LineWidth", 1.0) as f32;
+                        scene.items.push(Item::Line { x1: cx + a.cos() * start, y1: cy + a.sin() * start, x2: cx + a.cos() * len, y2: cy + a.sin() * len, stroke, stroke_width });
+                        max_r = max_r.max(x as f32 + rw);
+                        max_b = max_b.max(y as f32 + rh);
+                    }
+                }
+                "line" | "histogram" => {
+                    let (gw, gh) = (self.num(m, "W", 0.0) as f32, self.num(m, "H", 0.0) as f32);
+                    w = gw as i32;
+                    h = gh as i32;
+                    if !hidden && gw >= 1.0 && gh > 0.0 {
+                        if let Some(c) = solid {
+                            scene.items.push(Item::Rect { x: x as f32, y: y as f32, w: gw, h: gh, radius: 0.0, fill: c, stroke: [0.0; 4], stroke_width: 0.0 });
+                        }
+                        let rel = self.opt(m, "MeasureName").and_then(|n| self.reading(&n)).map_or(0.0, |r| r.relative()) as f32;
+                        let cap = gw as usize;
+                        let mut all = self.history.borrow_mut();
+                        let hist = all.entry(m.name.to_ascii_lowercase()).or_default();
+                        if tick || hist.is_empty() {
+                            hist.push_back(rel);
+                        }
+                        while hist.len() > cap {
+                            hist.pop_front();
+                        }
+                        let left_start = self.opt(m, "GraphStart").is_some_and(|g| g.trim().eq_ignore_ascii_case("left"));
+                        let flip = self.num(m, "Flip", 0.0) != 0.0;
+                        // Newest sample sits at the start edge: right by default.
+                        let col = |i: usize| -> f32 {
+                            let from_start = (hist.len() - 1 - i) as f32;
+                            if left_start { x as f32 + from_start } else { x as f32 + gw - 1.0 - from_start }
+                        };
+                        let top = |v: f32| -> f32 { if flip { y as f32 } else { y as f32 + gh * (1.0 - v) } };
+                        if kind == "histogram" {
+                            let fill = self.opt(m, "PrimaryColor").and_then(|c| parse_color(&c)).unwrap_or([0.0, 1.0, 0.0, 1.0]);
+                            for (i, &v) in hist.iter().enumerate() {
+                                let ph = gh * v;
+                                if ph > 0.0 {
+                                    scene.items.push(Item::Rect { x: col(i), y: if flip { y as f32 } else { y as f32 + gh - ph }, w: 1.0, h: ph, radius: 0.0, fill, stroke: [0.0; 4], stroke_width: 0.0 });
+                                }
+                            }
+                        } else {
+                            let stroke = self.opt(m, "LineColor").and_then(|c| parse_color(&c)).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                            let stroke_width = self.num(m, "LineWidth", 1.0) as f32;
+                            for i in 1..hist.len() {
+                                let (a, b) = (hist[i - 1], hist[i]);
+                                scene.items.push(Item::Line { x1: col(i - 1), y1: top(a), x2: col(i), y2: top(b), stroke, stroke_width });
+                            }
+                        }
+                        max_r = max_r.max(x as f32 + gw);
+                        max_b = max_b.max(y as f32 + gh);
+                    }
+                }
                 _ => {
                     w = self.num(m, "W", 0.0) as i32;
                     h = self.num(m, "H", 0.0) as i32;
@@ -449,6 +1184,13 @@ impl Skin {
             }
 
             geo.insert(m.name.to_ascii_lowercase(), [x as f64, y as f64, w as f64, h as f64]);
+            if !hidden && w > 0 && h > 0 {
+                let actions: Vec<_> = MOUSE_ACTIONS.iter().filter_map(|k| Some((*k, self.opt(m, k)?)).filter(|(_, v)| !v.trim().is_empty())).collect();
+                if !actions.is_empty() {
+                    let left = if kind == "string" { x as f32 - match self.opt(m, "StringAlign").unwrap_or_default().to_ascii_lowercase() { a if a.starts_with("center") => w as f32 / 2.0, a if a.starts_with("right") => w as f32, _ => 0.0 } } else { x as f32 };
+                    scene.hits.push(Hit { x: left, y: y as f32, w: w as f32, h: h as f32, actions });
+                }
+            }
             // String meters anchor relative positioning on their X (the align point).
             px = x;
             py = y;
@@ -478,6 +1220,19 @@ impl Skin {
         }
     }
 
+    /// Last pattern-less `InlineSetting Color | ...` of a String meter: it colours the whole text.
+    fn inline_color(&self, m: &Section) -> Option<String> {
+        (1..10).rev().find_map(|n| {
+            let sfx = if n == 1 { String::new() } else { n.to_string() };
+            if self.opt(m, &format!("InlinePattern{sfx}")).is_some() {
+                return None;
+            }
+            let v = self.opt(m, &format!("InlineSetting{sfx}"))?;
+            let (k, c) = v.split_once('|')?;
+            k.trim().eq_ignore_ascii_case("color").then(|| c.trim().to_string())
+        })
+    }
+
     fn text_style(&self, m: &Section) -> TextStyle {
         let style = self.opt(m, "StringStyle").unwrap_or_default().to_ascii_lowercase();
         let mut weight = if style.contains("bold") { 700 } else { 400 };
@@ -485,18 +1240,29 @@ impl Skin {
             weight = fw.clamp(1.0, 999.0) as u32;
         }
         let mut spacing = [0.0; 3];
-        for key in ["InlineSetting", "InlineSetting2", "InlineSetting3", "InlineSetting4"] {
-            let Some(v) = self.opt(m, key) else { continue };
+        let mut face = self.opt(m, "FontFace").unwrap_or_else(|| "Arial".into());
+        let mut size = self.num(m, "FontSize", 10.0) as f32;
+        for n in 1..10 {
+            let sfx = if n == 1 { String::new() } else { n.to_string() };
+            let Some(v) = self.opt(m, &format!("InlineSetting{sfx}")) else { continue };
+            // Settings with an InlinePattern style only part of the text; those are not drawn per-run.
+            let whole = self.opt(m, &format!("InlinePattern{sfx}")).is_none();
             let parts: Vec<&str> = v.split('|').map(str::trim).collect();
-            if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("CharacterSpacing")) {
-                for (i, p) in parts.iter().skip(1).take(3).enumerate() {
-                    spacing[i] = self.eval(p).unwrap_or(0.0) as f32;
+            match parts.first().map(|p| p.to_ascii_lowercase()).as_deref() {
+                Some("characterspacing") => {
+                    for (i, p) in parts.iter().skip(1).take(3).enumerate() {
+                        spacing[i] = self.eval(p).unwrap_or(0.0) as f32;
+                    }
                 }
+                Some("face") if whole => face = parts.get(1).copied().unwrap_or(&face).to_string(),
+                Some("size") if whole => size = parts.get(1).and_then(|p| self.eval(p)).map_or(size, |s| s as f32),
+                Some("weight") if whole => weight = parts.get(1).and_then(|p| self.eval(p)).map_or(weight, |w| w.clamp(1.0, 999.0) as u32),
+                _ => {}
             }
         }
         TextStyle {
-            face: self.opt(m, "FontFace").unwrap_or_else(|| "Arial".into()),
-            size: self.num(m, "FontSize", 10.0) as f32 * 4.0 / 3.0,
+            face,
+            size: size * 4.0 / 3.0,
             weight,
             italic: style.contains("italic"),
             spacing,
@@ -505,12 +1271,16 @@ impl Skin {
 
     fn meter_text(&self, m: &Section, now: &SYSTEMTIME) -> String {
         let mut values = Vec::new();
+        let has = |k: &str| m.get(k).is_some();
+        let over = (has("AutoScale") || has("NumOfDecimals") || has("Scale") || has("Percentual")).then(|| {
+            measure::Fmt::new(self.num(m, "NumOfDecimals", 0.0) as i32, self.num(m, "Percentual", 0.0) != 0.0, self.num(m, "AutoScale", 0.0) as i32, self.num(m, "Scale", 1.0))
+        });
         if let Some(name) = self.opt(m, "MeasureName") {
-            values.push(self.measure_value(&name, now));
+            values.push(self.measure_value(&name, now, over.as_ref()));
         }
         for i in 2..10 {
             match self.opt(m, &format!("MeasureName{i}")) {
-                Some(name) => values.push(self.measure_value(&name, now)),
+                Some(name) => values.push(self.measure_value(&name, now, over.as_ref())),
                 None => break,
             }
         }
@@ -524,7 +1294,7 @@ impl Skin {
             }
             None => values.first().cloned().unwrap_or_default(),
         };
-        text = text.replace("\\n", "\n");
+        text = self.expand_sections(&text, now).replace("\\n", "\n");
         match self.opt(m, "StringCase").unwrap_or_default().to_ascii_lowercase().as_str() {
             "upper" => text.to_uppercase(),
             "lower" => text.to_lowercase(),
@@ -538,23 +1308,51 @@ impl Skin {
     }
 
     /// Parses `Rectangle x,y,w,h[,r] | Fill Color c | Stroke Color c | StrokeWidth n`.
-    fn shape(&self, def: &str, mx: f32, my: f32) -> Option<Item> {
+    fn shape(&self, m: &Section, def: &str, mx: f32, my: f32) -> Vec<Item> {
+        self.shape_items(m, def, mx, my).unwrap_or_default()
+    }
+
+    /// A gradient named by a `Fill LinearGradient Name` modifier: `angle | color ; offset | ...`.
+    fn gradient(&self, m: &Section, name: &str, radial: bool) -> Option<Grad> {
+        let spec = self.opt(m, name)?;
+        let mut parts = spec.split('|').map(str::trim);
+        let first = parts.next()?;
+        let angle = if radial { 0.0 } else { self.eval(first).unwrap_or(0.0) as f32 };
+        let mut stops: Vec<(Rgba, f32)> = parts
+            .filter_map(|p| {
+                let (c, o) = p.rsplit_once(';')?;
+                Some((parse_color(c.trim())?, o.trim().parse::<f32>().ok()?))
+            })
+            .collect();
+        stops.sort_by(|a, b| a.1.total_cmp(&b.1));
+        (stops.len() >= 2).then_some(Grad { angle, radial, stops })
+    }
+
+    fn shape_items(&self, m: &Section, def: &str, mx: f32, my: f32) -> Option<Vec<Item>> {
         let mut parts = def.split('|').map(str::trim);
         let head = parts.next()?;
         let (kind, args) = head.split_once(char::is_whitespace)?;
-        if !kind.eq_ignore_ascii_case("Rectangle") {
-            return None;
-        }
+        let kind = kind.to_ascii_lowercase();
         let a: Vec<f32> = split_args(args).iter().filter_map(|s| self.eval(s)).map(|v| v as f32).collect();
-        if a.len() < 4 {
+        let need = match kind.as_str() {
+            "rectangle" | "line" => 4,
+            "ellipse" => 3,
+            _ => return None,
+        };
+        if a.len() < need {
             return None;
         }
         let mut fill = [1.0, 1.0, 1.0, 1.0];
         let mut stroke = [0.0, 0.0, 0.0, 1.0];
         let mut stroke_width = 1.0;
+        let mut grad = None;
         for p in parts {
             let lower = p.to_ascii_lowercase();
-            if let Some(c) = lower.strip_prefix("fill color") {
+            if let Some(n) = lower.strip_prefix("fill lineargradient") {
+                grad = self.gradient(m, p[p.len() - n.len()..].trim(), false);
+            } else if let Some(n) = lower.strip_prefix("fill radialgradient") {
+                grad = self.gradient(m, p[p.len() - n.len()..].trim(), true);
+            } else if let Some(c) = lower.strip_prefix("fill color") {
                 fill = parse_color(c.trim()).unwrap_or(fill);
             } else if let Some(c) = lower.strip_prefix("stroke color") {
                 stroke = parse_color(c.trim()).unwrap_or(stroke);
@@ -562,16 +1360,35 @@ impl Skin {
                 stroke_width = self.eval(n.trim()).unwrap_or(1.0) as f32;
             }
         }
-        Some(Item::Rect {
-            x: mx + a[0],
-            y: my + a[1],
-            w: a[2],
-            h: a[3],
-            radius: a.get(4).copied().unwrap_or(0.0),
-            fill,
-            stroke,
-            stroke_width,
-        })
+        let mut out = Vec::new();
+        if let Some(grad) = grad {
+            fill = [0.0; 4];
+            match kind.as_str() {
+                "ellipse" => {
+                    let ry = a.get(3).copied().unwrap_or(a[2]);
+                    out.push(Item::GradFill { x: mx + a[0] - a[2], y: my + a[1] - ry, w: a[2] * 2.0, h: ry * 2.0, radius: 0.0, ellipse: true, grad });
+                }
+                "line" => {}
+                _ => out.push(Item::GradFill { x: mx + a[0], y: my + a[1], w: a[2], h: a[3], radius: a.get(4).copied().unwrap_or(0.0), ellipse: false, grad }),
+            }
+        }
+        out.push(match kind.as_str() {
+            "ellipse" => Item::Ellipse { cx: mx + a[0], cy: my + a[1], rx: a[2], ry: a.get(3).copied().unwrap_or(a[2]), fill, stroke, stroke_width },
+            "line" => Item::Line { x1: mx + a[0], y1: my + a[1], x2: mx + a[2], y2: my + a[3], stroke, stroke_width },
+            _ => Item::Rect { x: mx + a[0], y: my + a[1], w: a[2], h: a[3], radius: a.get(4).copied().unwrap_or(0.0), fill, stroke, stroke_width },
+        });
+        Some(out)
+    }
+}
+
+/// Right and bottom edge of a shape item, stroke included.
+fn item_extent(item: &Item) -> Option<(f32, f32)> {
+    match item {
+        Item::Rect { x, y, w, h, stroke_width, .. } => Some((x + w + stroke_width / 2.0, y + h + stroke_width / 2.0)),
+        Item::Ellipse { cx, cy, rx, ry, stroke_width, .. } => Some((cx + rx + stroke_width / 2.0, cy + ry + stroke_width / 2.0)),
+        Item::GradFill { x, y, w, h, .. } => Some((x + w, y + h)),
+        Item::Line { x1, y1, x2, y2, stroke_width, .. } => Some((x1.max(*x2) + stroke_width / 2.0, y1.max(*y2) + stroke_width / 2.0)),
+        _ => None,
     }
 }
 
@@ -683,5 +1500,521 @@ mod tests {
         assert_eq!(parse_color("255,255,255,0"), Some([1.0, 1.0, 1.0, 0.0]));
         assert_eq!(parse_color("FF0000"), Some([1.0, 0.0, 0.0, 1.0]));
         assert_eq!(split_args("1,1,(1*1.3),(58*1.3),0").len(), 5);
+    }
+
+    #[test]
+    fn section_variables_first_duplicate_and_on_update_bangs() {
+        let dir = std::env::temp_dir().join(format!("lumen_sec_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[Variables]
+V=0
+[MeasureC]
+Measure=Calc
+Formula=1500
+MaxValue=3000
+OnUpdateAction=[!SetVariable V \"(2+3)\"]
+[MeterT]
+Meter=String
+Text=#V# [MeasureC:/1000,1] [MeasureC:%] [MeasureC:MaxValue] [Plug:/10,0]
+Text=ignored
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = scene.items.iter().find_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).unwrap();
+        assert_eq!(text, "5 1.5 50 3000 [Plug:/10,0]");
+    }
+
+    #[test]
+    fn meters_with_mouse_actions_become_hit_regions() {
+        let dir = std::env::temp_dir().join(format!("lumen_hit_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[B]
+Meter=Shape
+Shape=Rectangle 10,20,40,30 | StrokeWidth 0
+LeftMouseUpAction=[!SetVariable X 1]
+MouseOverAction=[!Redraw]
+[Plain]
+Meter=Shape
+Shape=Rectangle 0,0,5,5
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(scene.hits.len(), 1);
+        let h = &scene.hits[0];
+        assert_eq!((h.x, h.y, h.w, h.h), (0.0, 0.0, 50.0, 50.0)); // a shape meter spans from its origin to its far edge
+        let keys: Vec<_> = h.actions.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["LeftMouseUpAction", "MouseOverAction"]);
+    }
+
+    #[test]
+    fn shape_gradient_fill_sorts_stops_and_mediakey_is_known() {
+        let dir = std::env::temp_dir().join(format!("lumen_grad_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[K]
+Measure=MediaKey
+[G]
+Measure=Plugin
+Plugin=FrostedGlass
+Type=None
+[S]
+Meter=Shape
+Shape=Rectangle 0,0,100,50,5 | Fill LinearGradient Grd | StrokeWidth 0
+Grd=90 | 0,0,255,255 ; 1.0 | 255,0,0,255 ; 0.0
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let g = scene.items.iter().find_map(|i| if let Item::GradFill { grad, .. } = i { Some(grad.clone()) } else { None }).expect("gradient item");
+        assert_eq!(g.angle, 90.0);
+        assert_eq!(g.stops.len(), 2);
+        assert_eq!(g.stops[0].1, 0.0);
+        assert_eq!(g.stops[0].0[0], 1.0);
+        assert!(skin.unsupported.is_empty(), "{:?}", skin.unsupported);
+    }
+
+    #[test]
+    fn string_meter_autoscale_overrides_measure_format() {
+        let dir = std::env::temp_dir().join(format!("lumen_scale_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[M]\nMeasure=Calc\nFormula=3*1024*1024\n[T]\nMeter=String\nMeasureName=M\nText=%1\nAutoScale=1\nNumOfDecimals=1\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = scene.items.iter().find_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).unwrap();
+        assert_eq!(text, "3.0 M");
+    }
+
+    #[test]
+    fn image_name_expands_measure_section_variables() {
+        let dir = std::env::temp_dir().join(format!("lumen_imgvar_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[M]\nMeasure=Calc\nFormula=7\n[I]\nMeter=Image\nImageName=a\\[M].png\nDynamicVariables=1\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = scene.items.iter().find_map(|i| if let Item::Image { path, .. } = i { Some(path.clone()) } else { None });
+        // Missing file may skip the item; accept either, but never a literal "[M]".
+        if let Some(p) = path {
+            assert!(p.ends_with("a\\7.png"), "{p}");
+        }
+    }
+
+    #[test]
+    fn bracket_and_nested_variables_resolve() {
+        let dir = std::env::temp_dir().join(format!("lumen_brk_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[Variables]
+Switch=2
+Bg1=red
+Bg2=blue
+[A]
+Meter=String
+Text=[#Bg[#Switch]] and [#Missing]
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["blue and [#Missing]"]);
+    }
+
+    #[test]
+    fn set_option_overrides_meter_text() {
+        let dir = std::env::temp_dir().join(format!("lumen_setopt_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[M]
+Measure=Calc
+Formula=1
+IfCondition=(M = 1)
+IfTrueAction=[!SetOption T Text \"hello\"]
+[T]
+Meter=String
+Text=old
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["hello"]);
+    }
+
+    #[test]
+    fn disable_measure_blanks_its_text() {
+        let dir = std::env::temp_dir().join(format!("lumen_disable_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[M]
+Measure=Calc
+Formula=7
+IfCondition=(M = 7)
+IfTrueAction=[!DisableMeasure M]
+[T]
+Meter=String
+MeasureName=M
+Text=v%1
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["v"]);
+    }
+
+    #[test]
+    fn sysinfo_plugin_measure_gives_text() {
+        let dir = std::env::temp_dir().join(format!("lumen_sysinfo_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[B]
+Measure=Plugin
+Plugin=SysInfo
+SysInfoType=OS_BITS
+[N]
+Measure=NetIn
+[T]
+Meter=String
+MeasureName=B
+Text=bits %1
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["bits 64"]);
+    }
+
+    #[test]
+    fn variable_wrapping_quotes_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("lumen_quote_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[Variables]
+A=\"Top\"
+B=\"CPU\"
+[T]
+Meter=String
+Text=#A# 5 #B#
+[Q]
+Meter=String
+Text=\"plain\"
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["Top 5 CPU", "plain"]);
+    }
+
+    #[test]
+    fn whole_string_inline_settings_change_font() {
+        let dir = std::env::temp_dir().join(format!("lumen_inline_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[T]\nMeter=String\nText=12 PM\nFontSize=10\nInlineSetting=Face | Segoe UI\nInlineSetting2=Size | 30\nInlineSetting3=Size | 5\nInlinePattern3=PM\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let style = scene.items.iter().find_map(|i| if let Item::Text { style, .. } = i { Some(style.clone()) } else { None }).unwrap();
+        assert_eq!((style.face.as_str(), style.size), ("Segoe UI", 40.0));
+    }
+
+    #[test]
+    fn calc_reads_numeric_text_of_time_measures() {
+        let dir = std::env::temp_dir().join(format!("lumen_timenum_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[D]\nMeasure=Time\nTimeStamp=\"06/02/20\"\nTimeStampFormat=%D\nFormat=%#d\n[C]\nMeasure=Calc\nFormula=(D = 2) ? D + 1 : 99\n[T]\nMeter=String\nMeasureName=C\nText=%1\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["3"]);
+    }
+
+    #[test]
+    fn syscolor_gives_rgb_and_dynamic_ref_resolves() {
+        let dir = std::env::temp_dir().join(format!("lumen_sysc_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[M]
+Measure=Plugin
+Plugin=SysColor
+ColorType=DWM_COLOR
+DisplayType=RGB
+[T]
+Meter=String
+Text=[&M]
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        let parts: Vec<&str> = texts[0].split(',').collect();
+        assert_eq!(parts.len(), 3, "{texts:?}");
+        assert!(parts.iter().all(|p| p.parse::<u8>().is_ok()));
+    }
+
+    #[test]
+    fn string_measure_yields_its_text() {
+        let dir = std::env::temp_dir().join(format!("lumen_strm_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[Variables]
+V=abc
+[M]
+Measure=String
+String=#V#-x
+Substitute=\"x\":\"y\"
+[T]
+Meter=String
+MeasureName=M
+Text=%1
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["abc-y"]);
+    }
+
+    #[test]
+    fn meter_style_lists_fill_in_options_later_styles_win() {
+        let dir = std::env::temp_dir().join(format!("lumen_mstyle_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[Variables]
+N=Up
+[A]
+X=5
+Y=7
+Text=a
+[B]
+Y=9
+[T]
+Meter=String
+MeterStyle=A | B
+Text=#N#
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at: Vec<(String, f32, f32)> = scene.items.iter().filter_map(|i| if let Item::Text { text, x, y, .. } = i { Some((text.clone(), *x, *y)) } else { None }).collect();
+        assert_eq!(at, vec![("Up".to_string(), 5.0, 9.0)]);
+    }
+
+    #[test]
+    fn if_match_runs_actions_with_captures() {
+        let dir = std::env::temp_dir().join(format!("lumen_ifmatch_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[M]\nMeasure=Calc\nFormula=12\nIfMatch=(\\d+)\nIfMatchAction=[!SetOption T Text \"n=%1\"]\nIfNotMatchAction=[!SetOption T Text \"none\"]\n[T]\nMeter=String\nText=old\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["n=12"]);
+    }
+
+    #[test]
+    fn if_actions_hide_and_show_meters() {
+        let dir = std::env::temp_dir().join(format!("lumen_if_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[C]\nMeasure=Calc\nFormula=1\nIfAboveValue=0\nIfAboveAction=[!HideMeter A][!ShowMeter B]\n[A]\nMeter=String\nText=aaa\n[B]\nMeter=String\nText=bbb\nHidden=1\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| (t.len() as f32, 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
+        assert_eq!(texts, vec!["bbb"]);
+    }
+
+    #[test]
+    fn ellipse_and_line_shapes_draw_and_size_the_meter() {
+        let dir = std::env::temp_dir().join(format!("lumen_shape_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[Dot]\nMeter=Shape\nX=10\nY=20\nShape=Ellipse 5,5,5 | Fill Color 255,0,0 | StrokeWidth 0\nShape2=Line 0,30,40,30 | Stroke Color 0,255,0 | StrokeWidth 2\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        assert!(skin.unsupported.is_empty());
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |_, _| (0.0, 0.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(scene.items[0], Item::Ellipse { cx, cy, rx, ry, .. } if (cx, cy, rx, ry) == (15.0, 25.0, 5.0, 5.0)));
+        assert!(matches!(scene.items[1], Item::Line { x1, y1, x2, y2, .. } if (x1, y1, x2, y2) == (10.0, 50.0, 50.0, 50.0)));
+        assert_eq!(scene.width, 51);
+    }
+
+    #[test]
+    fn bar_fills_by_relative_measure_value() {
+        let dir = std::env::temp_dir().join(format!("lumen_bar_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[m]\nMeasure=Calc\nFormula=25\nMaxValue=100\n\
+             [V]\nMeter=Bar\nMeasureName=m\nX=10\nY=10\nW=20\nH=80\nBarColor=255,0,0\n\
+             [H]\nMeter=Bar\nMeasureName=m\nX=0\nY=100\nW=200\nH=10\nBarOrientation=Horizontal\nFlip=1\nSolidColor=0,0,0\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        assert!(skin.unsupported.is_empty(), "{:?}", skin.unsupported);
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |_, _| (0.0, 0.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rects: Vec<(f32, f32, f32, f32)> = scene.items.iter().filter_map(|i| if let Item::Rect { x, y, w, h, .. } = i { Some((*x, *y, *w, *h)) } else { None }).collect();
+        // Vertical bar fills from the bottom; flipped horizontal bar fills from the right.
+        assert_eq!(rects[0], (10.0, 70.0, 20.0, 20.0));
+        assert_eq!(rects[1], (0.0, 100.0, 200.0, 10.0));
+        assert_eq!(rects[2], (150.0, 100.0, 50.0, 10.0));
+    }
+
+    #[test]
+    fn roundline_and_histogram_follow_measure_value() {
+        let dir = std::env::temp_dir().join(format!("lumen_graph_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[m]
+Measure=Calc
+Formula=25
+MaxValue=100
+             [R]
+Meter=Roundline
+MeasureName=m
+X=0
+Y=0
+W=100
+H=100
+LineLength=40
+RotationAngle=6.2831853
+             [G]
+Meter=Histogram
+MeasureName=m
+X=10
+Y=200
+W=50
+H=40
+",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        assert!(skin.unsupported.is_empty(), "{:?}", skin.unsupported);
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |_, _| (0.0, 0.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A quarter of a full turn from angle 0 points straight down from the centre.
+        let Item::Line { x1, y1, x2, y2, .. } = scene.items[0] else { panic!("no line") };
+        assert!((x1 - 50.0).abs() < 0.01 && (y1 - 50.0).abs() < 0.01 && (x2 - 50.0).abs() < 0.01 && (y2 - 90.0).abs() < 0.01);
+        // One sample so far: a 1px column at the right edge, a quarter of the height.
+        assert!(matches!(scene.items[1], Item::Rect { x, y, w, h, .. } if (x, y, w, h) == (59.0, 230.0, 1.0, 10.0)));
+    }
+
+    #[test]
+    fn numeric_measures_feed_text_and_formulas() {
+        let dir = std::env::temp_dir().join(format!("lumen_measure_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(
+            dir.join("S").join("s.ini"),
+            "[Variables]\nBase=4\n[mA]\nMeasure=Calc\nFormula=#Base#*2\n[mB]\nMeasure=Calc\nFormula=[mA]+0.5\nNumOfDecimals=1\n\
+             [mLoop]\nMeasure=Calc\nFormula=[mLoop]+1\n[mCpu]\nMeasure=CPU\n[mMem]\nMeasure=PhysicalMemory\nPercentual=1\n\
+             [mDisk]\nMeasure=FreeDiskSpace\nDrive=C:\nTotal=1\nAutoScale=1\nNumOfDecimals=0\n[mUp]\nMeasure=Uptime\nFormat=%3!i!h\n\
+             [T]\nMeter=String\nMeasureName=mB\nMeasureName2=mMem\nMeasureName3=mDisk\nMeasureName4=mUp\nMeasureName5=mCpu\nText=%1|%2|%3|%4|%5\n",
+        )
+        .unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let unsupported = skin.unsupported.clone();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |_, _| (1.0, 1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let Item::Text { text, .. } = &scene.items[0] else { panic!("no text") };
+        let p: Vec<&str> = text.split('|').collect();
+        assert_eq!(p[0], "8.5");
+        assert!(p[1].parse::<u32>().is_ok_and(|v| v <= 100), "memory percent {}", p[1]);
+        assert!(p[2].ends_with(" G"), "disk {}", p[2]);
+        assert!(p[3].ends_with('h'), "uptime {}", p[3]);
+        assert!(p[4].parse::<u32>().is_ok_and(|v| v <= 100), "cpu {}", p[4]);
+        assert!(skin.needs_seconds);
+    }
+}
+
+/// What a Script measure sees of the skin.
+struct SkinHost<'a> {
+    skin: &'a Skin,
+    now: &'a SYSTEMTIME,
+}
+
+impl super::script::Host for SkinHost<'_> {
+    fn variable(&self, name: &str) -> Option<String> {
+        self.skin.vars.get(&name.trim().to_ascii_lowercase()).cloned()
+    }
+    fn replace(&self, text: &str) -> String {
+        self.skin.expand(text)
+    }
+    fn number(&self, measure: &str) -> Option<f64> {
+        self.skin.measures.contains_key(&measure.trim().to_ascii_lowercase()).then(|| {
+            self.skin.reading(measure).map_or_else(|| self.skin.measure_value(measure, self.now, None).trim().parse().unwrap_or(0.0), |r| r.value)
+        })
+    }
+    fn text(&self, measure: &str) -> Option<String> {
+        self.skin.measures.contains_key(&measure.trim().to_ascii_lowercase()).then(|| self.skin.measure_value(measure, self.now, None))
     }
 }

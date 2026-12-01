@@ -6,13 +6,13 @@ use std::path::Path;
 #[derive(Debug, Clone, Default)]
 pub struct Section {
     pub name: String,
-    /// Keys in file order. Later duplicates override earlier ones on lookup.
+    /// Keys in file order. The first duplicate wins on lookup, as with the Windows INI API.
     pub entries: Vec<(String, String)>,
 }
 
 impl Section {
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+        self.entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
     }
 }
 
