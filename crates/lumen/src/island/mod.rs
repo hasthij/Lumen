@@ -5,6 +5,7 @@
 mod clip;
 pub(crate) mod media;
 mod mixer;
+mod sysperf;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -287,6 +288,12 @@ enum Hover {
     Chip(u8),
     Item(usize),
     Add,
+    /// Launch tab: profile chip i, the "+" new-profile chip, the "Launch all" button.
+    Prof(usize),
+    ProfNew,
+    ProfAll,
+    /// System tab: show/hide chip for `SYS_ITEMS[i]`.
+    SysChip(usize),
     /// Sound tab: slider / mute of channel n (0 = master, i + 1 = app i), brightness pill.
     Vol(usize),
     Mute(usize),
@@ -470,21 +477,68 @@ struct Sys {
     /// Uptime second the disk was last queried.
     disk_at: u64,
     uptime_s: u64,
+    /// GPU load; None when the counter is missing.
+    gpu: Option<f32>,
+    /// Power draw proxy: CPU clock as a share of its base clock; None when the counter is missing.
+    power: Option<f32>,
+}
+
+/// Every System-tab readout the user can show or hide: (stored key, chip label).
+const SYS_ITEMS: [(&str, &str); 7] = [("cpu", "CPU"), ("gpu", "GPU"), ("mem", "Memory"), ("disk", "Disk"), ("power", "Power"), ("bat", "Battery"), ("up", "Uptime")];
+const SYS_CHIP_Y: f32 = 236.0;
+const SYS_CHIP_H: f32 = 24.0;
+
+/// Chip x-offsets and widths for the System-tab toggles, centred in a content width `cw`.
+fn sys_chip_layout(cw: f32) -> Vec<(f32, f32)> {
+    let widths: Vec<f32> = SYS_ITEMS.iter().map(|(_, l)| l.chars().count() as f32 * 7.0 + 18.0).collect();
+    let gap = 6.0;
+    let total = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
+    let mut x = ((cw - total) / 2.0).max(0.0);
+    widths
+        .into_iter()
+        .map(|w| {
+            let at = (x, w);
+            x += w + gap;
+            at
+        })
+        .collect()
 }
 
 fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / 1073741824.0)
 }
 
-/// Quick-launch paths, mixer pins (exe stems) and sticky notes, kept beside the config.
+/// A named quick-launch set: apps/files that open together or one by one.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct Profile {
+    name: String,
+    #[serde(default)]
+    apps: Vec<String>,
+}
+
+/// Apps one profile may hold.
+const PROFILE_CAP: usize = 30;
+/// Longest profile name, in characters.
+const NAME_MAX: usize = 16;
+
+/// Quick-launch profiles, mixer pins (exe stems) and sticky notes, kept beside the config.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Items {
-    #[serde(default)]
+    /// Legacy flat list from before profiles; `migrate` folds it into the first profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launch: Vec<String>,
+    #[serde(default)]
+    profiles: Vec<Profile>,
+    /// Selected profile.
+    #[serde(default)]
+    sel: usize,
     #[serde(default = "default_pins")]
     mix_pins: Vec<String>,
     #[serde(default)]
     notes: Vec<String>,
+    /// System-tab readouts the user switched off (keys of `SYS_ITEMS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sys_hide: Vec<String>,
 }
 
 fn default_pins() -> Vec<String> {
@@ -493,7 +547,7 @@ fn default_pins() -> Vec<String> {
 
 impl Default for Items {
     fn default() -> Items {
-        Items { launch: Vec::new(), mix_pins: default_pins(), notes: Vec::new() }
+        Items { launch: Vec::new(), profiles: vec![Profile { name: "Main".into(), apps: Vec::new() }], sel: 0, mix_pins: default_pins(), notes: Vec::new(), sys_hide: Vec::new() }
     }
 }
 
@@ -504,28 +558,120 @@ impl Items {
         p
     }
     fn load() -> Items {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+        let mut it: Items = std::fs::read_to_string(Self::path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        it.migrate();
+        it
+    }
+    /// Always at least one profile, the selection in range, and the legacy flat list moved into the first profile.
+    fn migrate(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile { name: "Main".into(), apps: Vec::new() });
+        }
+        if !self.launch.is_empty() {
+            let old = std::mem::take(&mut self.launch);
+            let first = &mut self.profiles[0].apps;
+            for p in old {
+                if !first.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                    first.push(p);
+                }
+            }
+        }
+        self.sel = self.sel.min(self.profiles.len() - 1);
+    }
+    /// Apps of the selected profile.
+    fn apps(&self) -> &[String] {
+        self.profiles.get(self.sel).map_or(&[], |p| &p.apps)
+    }
+    /// What "Launch all" opens: the selected profile's non-blank entries.
+    fn plan(&self) -> Vec<String> {
+        self.apps().iter().filter(|p| !p.trim().is_empty()).cloned().collect()
+    }
+    fn remove_app(&mut self, i: usize) {
+        if let Some(p) = self.profiles.get_mut(self.sel).filter(|p| i < p.apps.len()) {
+            p.apps.remove(i);
+            self.save();
+        }
+    }
+    /// Adds a blank-named profile and selects it; the caller puts it in rename mode.
+    fn new_profile(&mut self) {
+        self.profiles.push(Profile { name: String::new(), apps: Vec::new() });
+        self.sel = self.profiles.len() - 1;
+        self.save();
+    }
+    /// Deletes profile `i` (the last one stays) and keeps the selection on a valid profile.
+    fn delete_profile(&mut self, i: usize) {
+        if self.profiles.len() > 1 && i < self.profiles.len() {
+            self.profiles.remove(i);
+            if self.sel > i || self.sel >= self.profiles.len() {
+                self.sel = self.sel.saturating_sub(1).min(self.profiles.len() - 1);
+            }
+            self.save();
+        }
+    }
+    /// Gives a blank name its default ("Profile N") after renaming.
+    fn finish_rename(&mut self) {
+        let n = self.sel + 1;
+        if let Some(p) = self.profiles.get_mut(self.sel) {
+            p.name = p.name.trim().to_string();
+            if p.name.is_empty() {
+                p.name = format!("Profile {n}");
+            }
+        }
+        self.save();
     }
     fn save(&self) {
+        // Unit tests must never overwrite the user's real file.
+        if cfg!(test) {
+            return;
+        }
         if let Ok(s) = toml::to_string(self) {
             let _ = std::fs::write(Self::path(), s);
         }
     }
-    /// Adds launch paths (deduped, newest first) and caps the list.
-    fn add(&mut self, paths: Vec<String>) {
-        let v = &mut self.launch;
-        for p in paths {
-            v.retain(|x| !x.eq_ignore_ascii_case(&p));
-            v.insert(0, p);
+    fn sys_shown(&self, key: &str) -> bool {
+        !self.sys_hide.iter().any(|k| k == key)
+    }
+    /// Flips one System-tab readout on or off and saves.
+    fn toggle_sys(&mut self, key: &str) {
+        if let Some(i) = self.sys_hide.iter().position(|k| k == key) {
+            self.sys_hide.remove(i);
+        } else {
+            self.sys_hide.push(key.to_string());
         }
-        v.truncate(12);
         self.save();
+    }
+    /// Adds paths to the selected profile (deduped, in the order given) up to the cap; a full profile is left untouched.
+    fn add(&mut self, paths: Vec<String>) {
+        let Some(p) = self.profiles.get_mut(self.sel) else { return };
+        let before = p.apps.len();
+        for path in paths {
+            if p.apps.len() >= PROFILE_CAP {
+                break;
+            }
+            if !path.trim().is_empty() && !p.apps.iter().any(|x| x.eq_ignore_ascii_case(&path)) {
+                p.apps.push(path);
+            }
+        }
+        if p.apps.len() != before {
+            self.save();
+        }
     }
 }
 
 /// Shelf/Launch grid tile size and pitch.
 const TILE: f32 = 72.0;
 const TILE_P: f32 = 80.0;
+/// Top of the Launch tile grid (below the profile chip row).
+const TILES_Y: f32 = 92.0;
+/// Launch tab: "+" chip width and "Launch all" button width.
+const PROF_NEW: f32 = 28.0;
+const PROF_ALL: f32 = 96.0;
+
+/// Width of a profile chip for its name (room for the caret while renaming).
+fn prof_chip_w(name: &str, editing: bool) -> f32 {
+    let n = name.chars().count().max(5) + usize::from(editing);
+    (n as f32 * 7.5 + 24.0).clamp(56.0, 150.0)
+}
 
 pub(crate) fn open_path(p: &str) {
     unsafe {
@@ -543,10 +689,46 @@ fn file_name(p: &str) -> &str {
     }
 }
 
+/// Text layouts keyed by (string, format, box), reused across frames.
+struct TextCache {
+    dw: IDWriteFactory,
+    map: std::cell::RefCell<std::collections::HashMap<(String, usize, u32, u32), IDWriteTextLayout>>,
+    /// Flat-capped stroke for gauge arcs, created once.
+    flat: std::cell::RefCell<Option<ID2D1StrokeStyle>>,
+}
+
+impl TextCache {
+    const MAX: usize = 600;
+
+    fn new(dw: IDWriteFactory) -> TextCache {
+        TextCache { dw, map: Default::default(), flat: Default::default() }
+    }
+
+    fn clear(&self) {
+        self.map.borrow_mut().clear();
+    }
+
+    unsafe fn layout(&self, s: &str, f: &IDWriteTextFormat, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        let key = (s.to_string(), windows::core::Interface::as_raw(f) as usize, w.to_bits(), h.to_bits());
+        let mut map = self.map.borrow_mut();
+        if let Some(l) = map.get(&key) {
+            return Some(l.clone());
+        }
+        if map.len() >= Self::MAX {
+            map.clear();
+        }
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let l = self.dw.CreateTextLayout(&wide, f, w, h).ok()?;
+        map.insert(key, l.clone());
+        Some(l)
+    }
+}
+
 /// Drawing helper: panel design coordinates, one reusable brush.
 struct Ctx<'a> {
     rt: &'a ID2D1DCRenderTarget,
     br: &'a ID2D1SolidColorBrush,
+    tl: &'a TextCache,
     fg: (f32, f32, f32),
     /// Cover accent colour while the Spotify tint is on.
     acc: Option<(f32, f32, f32)>,
@@ -572,8 +754,12 @@ impl Ctx<'_> {
     }
     unsafe fn text(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, a: f32) {
         self.col(a);
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        self.rt.DrawText(&wide, f, &rect(self.ox + x, self.oy + y, w, h), self.br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        self.draw_text(s, f, x, y, w, h);
+    }
+    /// Draws through a cached text layout, so repeated frames skip shaping and line breaking.
+    unsafe fn draw_text(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32) {
+        let Some(layout) = self.tl.layout(s, f, w, h) else { return };
+        self.rt.DrawTextLayout(D2D_POINT_2F { x: self.ox + x, y: self.oy + y }, &layout, self.br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     unsafe fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32) {
         self.col(a);
@@ -583,8 +769,7 @@ impl Ctx<'_> {
     /// Dark text for use on a light filled shape (e.g. the play button).
     unsafe fn ink(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, a: f32) {
         self.br.SetColor(&color(0.04, 0.04, 0.06, a * self.alpha));
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        self.rt.DrawText(&wide, f, &rect(self.ox + x, self.oy + y, w, h), self.br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        self.draw_text(s, f, x, y, w, h);
     }
     /// Vector transport icon (0 play, 1 pause, 2 previous, 3 next) of half-size `s` centred on (x, y).
     unsafe fn icon(&self, kind: u8, x: f32, y: f32, s: f32, dark: bool, a: f32) {
@@ -659,9 +844,12 @@ impl Ctx<'_> {
             return;
         }
         // Flat caps: square arc ends, no rounded corners.
-        let cap = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_FLAT, endCap: D2D1_CAP_STYLE_FLAT, ..Default::default() };
-        let style = fac.CreateStrokeStyle(&cap, None).ok();
-        self.rt.DrawGeometry(&geo, self.br, w, style.as_ref());
+        let mut flat = self.tl.flat.borrow_mut();
+        if flat.is_none() {
+            let cap = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_FLAT, endCap: D2D1_CAP_STYLE_FLAT, ..Default::default() };
+            *flat = fac.CreateStrokeStyle(&cap, None).ok();
+        }
+        self.rt.DrawGeometry(&geo, self.br, w, flat.as_ref());
     }
     unsafe fn circle(&self, x: f32, y: f32, r: f32, a: f32) {
         self.col(a);
@@ -677,6 +865,7 @@ pub struct Island {
     rgb: (f32, f32, f32),
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
+    text: std::rc::Rc<TextCache>,
     wic: Option<IWICImagingFactory>,
     dc: HDC,
     bmp: HBITMAP,
@@ -695,6 +884,9 @@ pub struct Island {
     noise_bmp: Option<ID2D1Bitmap>,
     /// Backdrop + tint + grain baked at window size; per-frame fills are then a 1:1 copy.
     glass: Option<([u32; 9], ID2D1Bitmap)>,
+    /// Baked panel background (key, bitmap, used the backdrop glass) and the key of the previous frame.
+    bg: Option<(Vec<u32>, ID2D1Bitmap, bool)>,
+    bg_prev: Option<Vec<u32>>,
     /// Fractional wheel notches not yet applied, and an eased Sound slider: (target id, target, current).
     wheel: Option<(usize, f32, f32)>,
     wheel_hw: Instant,
@@ -761,6 +953,9 @@ pub struct Island {
     sys_prev: (u64, u64),
     sys: Option<Sys>,
     sys_t: Instant,
+    /// GPU / clock counters, opened on the first System-tab sample (None: unavailable).
+    perf: Option<sysperf::Perf>,
+    perf_tried: bool,
     /// Sound tab: playing apps, master (level, muted), brightness (None: no DDC/CI), last refresh,
     /// slider being dragged (channel, or usize::MAX for brightness).
     mix: Vec<mixer::Chan>,
@@ -779,6 +974,8 @@ pub struct Island {
     pick_hits: Vec<usize>,
     /// Note being edited on the Notes tab.
     edit: Option<usize>,
+    /// The selected Launch profile's name is being typed.
+    pedit: bool,
     /// Quick-launch and shelf paths (own file, so a settings save never clobbers them).
     items: Items,
     own_seq: u32,
@@ -811,6 +1008,7 @@ impl Island {
                 rgb: parse_rgb(&cfg.bg),
                 cfg: cfg.clone(),
                 d2d,
+                text: std::rc::Rc::new(TextCache::new(dw.clone())),
                 dw,
                 wic: None,
                 dc: CreateCompatibleDC(None),
@@ -826,6 +1024,8 @@ impl Island {
                 snap_bmp: None,
                 noise_bmp: None,
                 glass: None,
+                bg: None,
+                bg_prev: None,
                 wheel: None,
                 wheel_hw: Instant::now(),
                 arts: Default::default(),
@@ -872,6 +1072,8 @@ impl Island {
                 store: clip::Store::load(cfg.history_days),
                 sys_prev: (0, 0),
                 sys: None,
+                perf: None,
+                perf_tried: false,
                 sys_t: now.checked_sub(Duration::from_secs(5)).unwrap_or(now),
                 mix: Vec::new(),
                 master: (0.0, false),
@@ -885,6 +1087,7 @@ impl Island {
                 pick_q: String::new(),
                 pick_hits: Vec::new(),
                 edit: None,
+                pedit: false,
                 items: Items::load(),
                 own_seq: 0,
                 worker: Some(worker),
@@ -924,10 +1127,13 @@ impl Island {
             self.master = (0.6, false);
             self.bri = vec![Some(0.72)];
             self.items.notes = vec!["Reply to Sam about the build".into(), "Ship 0.5.4, tidy settings".into()];
-            self.items.launch = [r"C:\Windows\System32\notepad.exe", r"C:\Windows\System32\calc.exe", r"C:\Windows\System32\mspaint.exe", r"C:\Windows\explorer.exe"]
-                .iter()
-                .map(|p| p.to_string())
-                .collect();
+            let apps = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            self.items.profiles = vec![
+                Profile { name: "Everyday".into(), apps: apps(&[r"C:\Windows\System32\notepad.exe", r"C:\Windows\System32\calc.exe", r"C:\Windows\explorer.exe"]) },
+                Profile { name: "Create".into(), apps: apps(&[r"C:\Windows\System32\mspaint.exe", r"C:\Windows\System32\notepad.exe"]) },
+                Profile { name: "Focus".into(), apps: apps(&[r"C:\Windows\System32\calc.exe"]) },
+            ];
+            self.items.sel = 0;
             if self.tab == Tab::Media {
                 self.seed_media();
             }
@@ -937,6 +1143,11 @@ impl Island {
             self.vel = 0.0;
             self.tab_a = 1.0;
             self.sample_sys();
+            if self.tab == Tab::System {
+                // Rate counters (GPU, clock) need a second sample.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                self.sample_sys();
+            }
             // Paint until card fade-ins settle; the hidden layered window may refuse the update, the bitmap is drawn either way.
             for _ in 0..40 {
                 let _ = self.paint();
@@ -947,6 +1158,9 @@ impl Island {
             }
             if self.rt.is_none() || !self.has_bmp {
                 return None;
+            }
+            if std::env::var_os("LUMEN_BENCH").is_some() {
+                self.bench(tab);
             }
             let (w, h) = (self.px.0 as u32, self.px.1 as u32);
             let mut info = BITMAPINFO {
@@ -973,6 +1187,36 @@ impl Island {
             }
             Some((w, h, px))
         }
+    }
+
+    /// `LUMEN_BENCH=1 --island-snapshot <tab>`: times full repaints (draw + layered-window update) and prints
+    /// avg / p95 / max milliseconds, plus the fps the average allows.
+    unsafe fn bench(&mut self, tab: &str) {
+        const FRAMES: usize = 200;
+        let mut ms: Vec<f64> = Vec::with_capacity(FRAMES);
+        for _ in 0..FRAMES {
+            let t = Instant::now();
+            let _ = self.paint();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        // Split: draw only vs EndDraw (software raster).
+        let rt = self.rt.clone().unwrap();
+        let (mut d, mut e) = (0.0, 0.0);
+        for _ in 0..FRAMES {
+            let t = Instant::now();
+            rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.px.0, bottom: self.px.1 }).ok();
+            rt.BeginDraw();
+            rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            let _ = self.draw(&rt);
+            d += t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let _ = rt.EndDraw(None, None);
+            e += t.elapsed().as_secs_f64() * 1000.0;
+        }
+        println!("split: draw {:.2} ms, enddraw {:.2} ms", d / FRAMES as f64, e / FRAMES as f64);
+        ms.sort_by(|a, b| a.total_cmp(b));
+        let avg = ms.iter().sum::<f64>() / FRAMES as f64;
+        println!("bench {tab}: avg {avg:.2} ms ({:.0} fps)  p95 {:.2} ms  max {:.2} ms  window {}x{}", 1000.0 / avg, ms[FRAMES * 95 / 100], ms[FRAMES - 1], self.px.0, self.px.1);
     }
 
     /// For `--island-snapshot media`: one sample Spotify session with a generated cover, so the real Media tab
@@ -1006,6 +1250,7 @@ impl Island {
             self.snap = None;
             self.snap_bmp = None;
             self.glass = None;
+            self.bg = None;
         }
         self.side = parse_side(&cfg.side);
         self.rgb = parse_rgb(&cfg.bg);
@@ -1020,6 +1265,7 @@ impl Island {
             let was = (self.org, self.px);
             unsafe { self.place() };
             self.glass = None;
+            self.bg = None;
             // Re-shoot only if place() moved/resized the window (snap_lum is measured there); a re-shoot while
             // open would also grab our own panel, and per-slider-tick full-monitor blurs are costly.
             if self.mode == Mode::Open && was != (self.org, self.px) {
@@ -1409,6 +1655,9 @@ impl Island {
             return;
         }
         let was = self.mode;
+        if m != Mode::Open {
+            self.end_pedit();
+        }
         self.mode = m;
         self.off_since = None;
         self.nudge_until = None;
@@ -1471,8 +1720,10 @@ impl Island {
         self.rt = None;
         self.snap_bmp = None;
         self.glass = None;
+            self.bg = None;
         self.noise_bmp = None;
         self.cov_bmp = None;
+            self.bg = None;
         self.arts.clear();
         self.fonts = None;
         if self.has_bmp {
@@ -1537,6 +1788,7 @@ impl Island {
                 _ => None,
             };
             self.cov_bmp = None;
+            self.bg = None;
             self.cov_key = key;
         }
         let (Some(t), Some(c)) = (self.cov_tgt, self.cov_cur) else {
@@ -1597,7 +1849,7 @@ impl Island {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
+        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         if now.duration_since(self.fs_checked) >= Duration::from_millis(500) {
             self.fs_checked = now;
@@ -1657,7 +1909,7 @@ impl Island {
         }
         if self.mode == Mode::Open && self.tab == Tab::System && now.duration_since(self.sys_t) >= Duration::from_secs(1) {
             // Repaint only when a shown figure changes.
-            let key = |s: Option<Sys>| s.map(|s| ((s.cpu * 100.0) as u32, (s.ram * 100.0) as u32, s.bat, s.uptime_s / 60, s.disk_free >> 26));
+            let key = |s: Option<Sys>| s.map(|s| ((s.cpu * 100.0) as u32, (s.ram * 100.0) as u32, s.bat, s.uptime_s / 60, s.disk_free >> 26, s.gpu.map(|g| (g * 100.0) as u32), s.power.map(|p| (p * 100.0) as u32)));
             let before = key(self.sys);
             unsafe { self.sample_sys() };
             if key(self.sys) != before {
@@ -1769,6 +2021,7 @@ impl Island {
 
     unsafe fn ensure_surface(&mut self) -> Result<()> {
         if self.fonts.is_none() {
+            self.text.clear();
             self.fonts = Some(Fonts::new(&self.dw, &self.cfg.font, self.cfg.font_size)?);
         }
         if self.rt.is_some() && self.surf == self.px {
@@ -1777,8 +2030,10 @@ impl Island {
         self.rt = None;
         self.snap_bmp = None;
         self.glass = None;
+            self.bg = None;
         self.noise_bmp = None;
         self.cov_bmp = None;
+            self.bg = None;
         self.arts.clear();
         if !self.has_bmp || self.surf != self.px {
             let info = BITMAPINFO {
@@ -1834,8 +2089,10 @@ impl Island {
             self.rt = None;
             self.snap_bmp = None;
         self.glass = None;
+            self.bg = None;
             self.noise_bmp = None;
             self.cov_bmp = None;
+            self.bg = None;
             self.arts.clear();
             self.icons.clear();
             return drawn.and(ended);
@@ -1927,6 +2184,7 @@ impl Island {
         self.snap = None;
         self.snap_bmp = None;
         self.glass = None;
+            self.bg = None;
         if self.cfg.blur == 0 {
             return;
         }
@@ -2060,31 +2318,20 @@ impl Island {
         Ok(Some(rt.CreateBitmapBrush(self.glass.as_ref().map(|(_, b)| b), Some(&bp), None)?))
     }
 
-    unsafe fn draw(&mut self, rt: &ID2D1DCRenderTarget) -> Result<()> {
-        let (ext, hh, k) = self.shape();
-        if ext < 0.5 {
-            return Ok(());
-        }
-        let br = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 1.0), None)?;
-        // Peek is the logo orb; the glass panel fades in over it as the island opens.
-        let panel = (k / 0.25).clamp(0.0, 1.0);
-        if panel < 1.0 {
-            self.orb(rt, &br, (ext / PEEK_EXT).min(1.0), 1.0 - panel)?;
-        }
-        if panel <= 0.0 {
-            return Ok(());
-        }
+    /// The glass panel background (blurred backdrop, tint, cover colour, sheen, grain, edge) onto `tg`.
+    /// Returns whether a backdrop glass was used, which decides the text colour.
+    unsafe fn bg_paint(&mut self, rt: &ID2D1DCRenderTarget, tg: &ID2D1RenderTarget, ext: f32, hh: f32, k: f32, panel: f32, (r, g, b, ta): (f32, f32, f32, f32)) -> Result<bool> {
+        let br = tg.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 1.0), None)?;
         let geo = self.geometry(ext, hh, k)?;
-        let (r, g, b, ta) = self.tint();
         let glass = self.glass(rt, (r, g, b, ta))?;
         if let Some(gb) = &glass {
             gb.SetOpacity(panel);
-            rt.FillGeometry(&geo, gb, None::<&ID2D1Brush>);
+            tg.FillGeometry(&geo, gb, None::<&ID2D1Brush>);
         } else {
             // Without a backdrop a see-through tint would show the desktop sharp; keep it readable.
             let ta = if self.cfg.blur > 0 { ta.max(0.85) } else { ta };
             br.SetColor(&color(r, g, b, ta * panel));
-            rt.FillGeometry(&geo, &br, None::<&ID2D1Brush>);
+            tg.FillGeometry(&geo, &br, None::<&ID2D1Brush>);
         }
         let (l, t, rr, bb) = self.bounds(ext, hh);
         // The front Spotify cover, blurred into soft ambient colour fields behind the panel (static), when the tint is on.
@@ -2101,20 +2348,20 @@ impl Island {
             let k = (w / sz.width.max(1.0)).max(h / sz.height.max(1.0));
             let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
             let brp = D2D1_BRUSH_PROPERTIES { opacity: panel, transform: Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: l + (w - sz.width * k) / 2.0, M32: t + (h - sz.height * k) / 2.0 } };
-            let ab = rt.CreateBitmapBrush(bmp, Some(&bp), Some(&brp))?;
-            rt.FillGeometry(&geo, &ab, None::<&ID2D1Brush>);
+            let ab = tg.CreateBitmapBrush(bmp, Some(&bp), Some(&brp))?;
+            tg.FillGeometry(&geo, &ab, None::<&ID2D1Brush>);
             // Dark scrim, heavier toward the bottom, so text and controls stay readable on any cover.
             let stops = [
                 D2D1_GRADIENT_STOP { position: 0.0, color: color(0.0, 0.0, 0.0, 0.3 * panel) },
                 D2D1_GRADIENT_STOP { position: 1.0, color: color(0.0, 0.0, 0.0, 0.5 * panel) },
             ];
-            let col = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-            let sb = rt.CreateLinearGradientBrush(
+            let col = tg.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let sb = tg.CreateLinearGradientBrush(
                 &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: l, y: t }, endPoint: D2D_POINT_2F { x: l, y: bb } },
                 None,
                 &col,
             )?;
-            rt.FillGeometry(&geo, &sb, None::<&ID2D1Brush>);
+            tg.FillGeometry(&geo, &sb, None::<&ID2D1Brush>);
         } else if let Some(p) = self.cov_cur {
             // No cover bitmap yet: soft colour pools from the palette.
             let (w, h) = (rr - l, bb - t);
@@ -2124,13 +2371,13 @@ impl Island {
                     D2D1_GRADIENT_STOP { position: 0.0, color: color(c.0, c.1, c.2, al * panel) },
                     D2D1_GRADIENT_STOP { position: 1.0, color: color(c.0, c.1, c.2, 0.0) },
                 ];
-                let col = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-                let gb = rt.CreateRadialGradientBrush(
+                let col = tg.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let gb = tg.CreateRadialGradientBrush(
                     &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: D2D_POINT_2F { x: l + w * fx, y: t + h * fy }, gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 }, radiusX: w.max(h) * rad, radiusY: w.max(h) * rad * 0.8 },
                     None,
                     &col,
                 )?;
-                rt.FillGeometry(&geo, &gb, None::<&ID2D1Brush>);
+                tg.FillGeometry(&geo, &gb, None::<&ID2D1Brush>);
             }
         }
         if self.cfg.sheen {
@@ -2138,27 +2385,101 @@ impl Island {
                 D2D1_GRADIENT_STOP { position: 0.0, color: color(1.0, 1.0, 1.0, 0.12 * panel) },
                 D2D1_GRADIENT_STOP { position: 1.0, color: color(1.0, 1.0, 1.0, 0.0) },
             ];
-            let col = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-            let lb = rt.CreateLinearGradientBrush(
+            let col = tg.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let lb = tg.CreateLinearGradientBrush(
                 &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: l, y: t }, endPoint: D2D_POINT_2F { x: l, y: t + (bb - t) * 0.38 } },
                 None,
                 &col,
             )?;
-            rt.FillGeometry(&geo, &lb, None::<&ID2D1Brush>);
+            tg.FillGeometry(&geo, &lb, None::<&ID2D1Brush>);
         }
         if self.cfg.grain && glass.is_none() {
             if let Some(nb) = self.noise(rt)? {
                 nb.SetOpacity(panel);
-                rt.FillGeometry(&geo, &nb, None::<&ID2D1Brush>);
+                tg.FillGeometry(&geo, &nb, None::<&ID2D1Brush>);
             }
         }
         if self.cfg.edge > 0.0 {
             br.SetColor(&color(1.0, 1.0, 1.0, self.cfg.edge * panel));
-            rt.DrawGeometry(&geo, &br, 1.0 / self.s, None);
+            tg.DrawGeometry(&geo, &br, 1.0 / self.s, None);
         }
+        Ok(glass.is_some())
+    }
+
+    /// Cache key of everything the background pixels depend on.
+    fn bg_key(&self, ext: f32, hh: f32, k: f32, tint: (f32, f32, f32, f32)) -> Vec<u32> {
+        let mut v = vec![
+            ext.to_bits(), hh.to_bits(), k.to_bits(), tint.0.to_bits(), tint.1.to_bits(), tint.2.to_bits(), tint.3.to_bits(),
+            self.px.0 as u32, self.px.1 as u32, self.org.0 as u32, self.org.1 as u32, self.s.to_bits(),
+            self.cfg.sheen as u32, self.cfg.edge.to_bits(), self.cfg.grain as u32, self.cfg.blur as u32, self.cfg.radius.to_bits(),
+            self.side as u32, self.cov_cur.is_some() as u32,
+        ];
+        if let Some(p) = self.cov_cur {
+            v.extend(p.iter().map(|f| f.to_bits()));
+        }
+        v
+    }
+
+    /// Paints the panel background, from a baked bitmap once the shape has held still for a frame.
+    /// Returns whether the backdrop glass was in use.
+    unsafe fn bg_draw(&mut self, rt: &ID2D1DCRenderTarget, ext: f32, hh: f32, k: f32, panel: f32, tint: (f32, f32, f32, f32)) -> Result<bool> {
+        let key = self.bg_key(ext, hh, k, tint);
+        if let Some((ck, bmp, glassy)) = &self.bg {
+            if *ck == key {
+                let (w, h) = (self.px.0 as f32 / self.s, self.px.1 as f32 / self.s);
+                rt.DrawBitmap(bmp, Some(&rect(0.0, 0.0, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                return Ok(*glassy);
+            }
+        }
+        let settled = self.bg_prev.as_ref() == Some(&key);
+        self.bg_prev = Some(key.clone());
+        if !settled {
+            self.bg = None;
+            let rt_base: ID2D1RenderTarget = windows::core::Interface::cast(rt)?;
+            return self.bg_paint(rt, &rt_base, ext, hh, k, panel, tint);
+        }
+        let (w, h) = (self.px.0 as f32 / self.s, self.px.1 as f32 / self.s);
+        let brt = rt.CreateCompatibleRenderTarget(
+            Some(&D2D_SIZE_F { width: w, height: h }),
+            Some(&D2D_SIZE_U { width: self.px.0 as u32, height: self.px.1 as u32 }),
+            None,
+            D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+        )?;
+        let tg: ID2D1RenderTarget = windows::core::Interface::cast(&brt)?;
+        brt.BeginDraw();
+        brt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+        brt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let glassy = self.bg_paint(rt, &tg, ext, hh, k, panel, tint);
+        let ended = brt.EndDraw(None, None);
+        let glassy = glassy?;
+        ended?;
+        let bmp = brt.GetBitmap()?;
+        rt.DrawBitmap(&bmp, Some(&rect(0.0, 0.0, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        self.bg = Some((key, bmp, glassy));
+        Ok(glassy)
+    }
+
+    unsafe fn draw(&mut self, rt: &ID2D1DCRenderTarget) -> Result<()> {
+        let (ext, hh, k) = self.shape();
+        if ext < 0.5 {
+            return Ok(());
+        }
+        let br = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 1.0), None)?;
+        // Peek is the logo orb; the glass panel fades in over it as the island opens.
+        let panel = (k / 0.25).clamp(0.0, 1.0);
+        if panel < 1.0 {
+            self.orb(rt, &br, (ext / PEEK_EXT).min(1.0), 1.0 - panel)?;
+        }
+        if panel <= 0.0 {
+            return Ok(());
+        }
+        let tint = self.tint();
+        let (r, g, b, ta) = tint;
+        let (l, t, rr, bb) = self.bounds(ext, hh);
+        let glassy = self.bg_draw(rt, ext, hh, k, panel, tint)?;
         // Pick text colour from what the eye sees: the tint laid over the blurred backdrop.
         let tl = 0.299 * r + 0.587 * g + 0.114 * b;
-        let lum = if glass.is_some() { tl * ta + self.snap_lum * (1.0 - ta) } else if self.cfg.tint == "clear" { 0.0 } else { tl };
+        let lum = if glassy { tl * ta + self.snap_lum * (1.0 - ta) } else if self.cfg.tint == "clear" { 0.0 } else { tl };
         let light = lum > 0.58;
         let fg = if light { (0.06, 0.06, 0.07) } else { (1.0, 1.0, 1.0) };
         let a = ((k - 0.45) / 0.45).clamp(0.0, 1.0);
@@ -2219,8 +2540,9 @@ impl Island {
 
     unsafe fn content(&mut self, rt: &ID2D1DCRenderTarget, br: &ID2D1SolidColorBrush, fg: (f32, f32, f32), alpha: f32, ox: f32, oy: f32) -> Result<()> {
         let fo = self.fonts.clone().unwrap();
+        let tl = self.text.clone();
         let sessions: Vec<media::Media> = self.worker.as_ref().map(|w| w.state.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
-        let c = Ctx { rt, br, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha, ox, oy };
+        let c = Ctx { rt, br, tl: &tl, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha, ox, oy };
         let (bw, _) = self.cb();
 
         // Tab bar.
@@ -2266,7 +2588,7 @@ impl Island {
         let te = { let t = self.tab_a; 1.0 - (1.0 - t).powi(3) };
         let alpha = alpha * te;
         let ox = ox + (1.0 - te) * 28.0 * self.tab_dir;
-        let c = Ctx { rt, br, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha, ox, oy };
+        let c = Ctx { rt, br, tl: &tl, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha, ox, oy };
 
         if self.tab == Tab::Clip {
             let cw = bw - 2.0 * PAD;
@@ -2456,33 +2778,58 @@ impl Island {
             let up = s.uptime_s;
             let up = if up >= 86400 { format!("{}d {}h", up / 86400, up / 3600 % 24) } else { format!("{}h {}m", up / 3600, up / 60 % 60) };
             let disk = 1.0 - s.disk_free as f32 / s.disk_total.max(1) as f32;
-            // (fraction, label, detail, warn)
-            let mut g: Vec<(f32, &str, String, bool)> = vec![
-                (s.cpu, "CPU", "Usage".into(), s.cpu > 0.9),
-                (s.ram, "Memory", if cw / 4.0 < 90.0 { format!("{} used", gb(s.ram_used)) } else { format!("{} / {}", gb(s.ram_used), gb(s.ram_total)) }, s.ram > 0.9),
-                (disk, "Disk C:", format!("{} free", gb(s.disk_free)), disk > 0.9),
-            ];
-            if let Some((p, chg)) = s.bat {
+            // (key, fraction, label, detail, warn); readouts without a sensor on this machine are left out.
+            let shown = |k: &str| self.items.sys_shown(k);
+            let mut g: Vec<(&str, f32, &str, String, bool)> = Vec::new();
+            if shown("cpu") {
+                g.push(("cpu", s.cpu, "CPU", "Usage".into(), s.cpu > 0.9));
+            }
+            if let (true, Some(f)) = (shown("gpu"), s.gpu) {
+                g.push(("gpu", f, "GPU", "Usage".into(), f > 0.9));
+            }
+            if shown("mem") {
+                let detail = if cw / 6.0 < 90.0 { gb(s.ram_used) } else { format!("{} / {}", gb(s.ram_used), gb(s.ram_total)) };
+                g.push(("mem", s.ram, "Memory", detail, s.ram > 0.9));
+            }
+            if shown("disk") {
+                g.push(("disk", disk, "Disk C:", format!("{:.0} GB free", s.disk_free as f64 / 1073741824.0), disk > 0.9));
+            }
+            if let (true, Some(f)) = (shown("power"), s.power) {
+                g.push(("power", f, "Power", "CPU clock".into(), false));
+            }
+            if let (true, Some((p, chg))) = (shown("bat"), s.bat) {
                 let f = p as f32 / 100.0;
-                g.push((f, "Battery", if chg { "Charging".into() } else { "On battery".into() }, f < 0.2 && !chg));
+                g.push(("bat", f, "Battery", if chg { "Charging".into() } else { "On battery".into() }, f < 0.2 && !chg));
             }
             // One row of gauges, side by side.
-            let slot = cw / g.len() as f32;
-            let r = (slot / 2.0 - 10.0).min(34.0);
-            let cy = 68.0 + r;
-            for (i, (f, label, detail, warn)) in g.iter().enumerate() {
-                let x = PAD + slot * i as f32;
-                let cx = x + slot / 2.0;
-                c.ring(cx, cy, r, 12.0, *f, 1.0, *warn);
-                c.text(&format!("{:.0}%", f * 100.0), &fo.num, x, cy - 12.0, slot, 24.0, 0.95);
-                c.text(label, &fo.center, x, cy + r + 8.0, slot, 18.0, 0.85);
-                c.text(detail, &fo.center, x + 2.0, cy + r + 26.0, slot - 4.0, 16.0, 0.45);
+            let (mut r, mut cy) = (0.0, 56.0);
+            if !g.is_empty() {
+                let slot = cw / g.len() as f32;
+                r = (slot / 2.0 - 10.0).min(34.0);
+                cy = 68.0 + r;
+                for (i, (_, f, label, detail, warn)) in g.iter().enumerate() {
+                    let x = PAD + slot * i as f32;
+                    let cx = x + slot / 2.0;
+                    c.ring(cx, cy, r, 12.0, *f, 1.0, *warn);
+                    c.text(&format!("{:.0}%", f * 100.0), &fo.num, x, cy - 12.0, slot, 24.0, 0.95);
+                    c.text(label, &fo.center, x, cy + r + 8.0, slot, 18.0, 0.85);
+                    c.text(detail, &fo.center, x + 2.0, cy + r + 26.0, slot - 4.0, 16.0, 0.45);
+                }
             }
-            let y = cy + r + 52.0;
-            c.rrect(PAD, y, cw, 34.0, 12.0, 0.06);
-            c.text("\u{E823}", &fo.icon, PAD + 8.0, y, 24.0, 34.0, 0.75);
-            c.text("Uptime", &fo.body, PAD + 38.0, y, cw - 170.0, 34.0, 0.9);
-            c.text(&up, &fo.small_r, PAD + cw - 140.0, y, 130.0, 34.0, 0.6);
+            if shown("up") {
+                let y = if g.is_empty() { 68.0 } else { cy + r + 52.0 };
+                c.rrect(PAD, y, cw, 34.0, 12.0, 0.06);
+                c.text("\u{E823}", &fo.icon, PAD + 8.0, y, 24.0, 34.0, 0.75);
+                c.text("Uptime", &fo.body, PAD + 38.0, y, cw - 170.0, 34.0, 0.9);
+                c.text(&up, &fo.small_r, PAD + cw - 140.0, y, 130.0, 34.0, 0.6);
+            }
+            // Toggle chips: lit = shown. Always listed, so a hidden readout can be brought back.
+            for (i, ((key, label), (cx, w))) in SYS_ITEMS.iter().zip(sys_chip_layout(cw)).enumerate() {
+                let on = shown(key);
+                let hot = self.hover == Hover::SysChip(i);
+                c.rrect(PAD + cx, SYS_CHIP_Y, w, SYS_CHIP_H, 8.0, if on { 0.16 } else if hot { 0.1 } else { 0.05 });
+                c.text(label, &fo.center, PAD + cx, SYS_CHIP_Y, w, SYS_CHIP_H, if on { 1.0 } else if hot { 0.7 } else { 0.4 });
+            }
             return Ok(());
         }
 
@@ -2567,18 +2914,40 @@ impl Island {
         if self.tab == Tab::Launch {
             let cw = bw - 2.0 * PAD;
             let n = self.shown();
+            // Profile chips, "+" new profile, "Launch all".
+            let (chips, nx) = self.prof_layout();
+            for (i, x, w) in chips {
+                let on = i == self.items.sel;
+                let hot = self.hover == Hover::Prof(i);
+                c.rrect(x, CHIP_Y, w, CHIP_H, 8.0, if on { 0.16 } else if hot { 0.12 } else { 0.06 });
+                let name = &self.items.profiles[i].name;
+                let label = if on && self.pedit { format!("{name}|") } else if name.is_empty() { "Profile".to_string() } else { name.clone() };
+                c.text(&label, &fo.center, x, CHIP_Y, w, CHIP_H, if on { 1.0 } else if hot { 0.8 } else { 0.55 });
+            }
+            let hot = self.hover == Hover::ProfNew;
+            c.rrect(nx, CHIP_Y, PROF_NEW, CHIP_H, 8.0, if hot { 0.16 } else { 0.06 });
+            c.text("\u{E710}", &fo.icon, nx, CHIP_Y, PROF_NEW, CHIP_H, if hot { 1.0 } else { 0.6 });
+            let ready = !self.items.plan().is_empty();
+            let hot = ready && self.hover == Hover::ProfAll;
+            let ax0 = bw - PAD - PROF_ALL;
+            c.rrect(ax0, CHIP_Y, PROF_ALL, CHIP_H, 12.0, if !ready { 0.06 } else if hot { 0.95 } else { 0.82 });
+            if ready {
+                c.ink("Launch all", &fo.center, ax0, CHIP_Y, PROF_ALL, CHIP_H, 1.0);
+            } else {
+                c.text("Launch all", &fo.center, ax0, CHIP_Y, PROF_ALL, CHIP_H, 0.35);
+            }
             // "+" tile: opens a file picker.
             let (ax, ay) = self.tile_xy(n);
             let hot = self.hover == Hover::Add;
             c.rrect(ax, ay, TILE, TILE, 14.0, if hot { 0.14 } else { 0.06 });
             c.text("\u{E710}", &fo.icon_big, ax, ay + 8.0, TILE, 36.0, if hot { 1.0 } else { 0.6 });
             c.text("Add", &fo.center, ax + 4.0, ay + 48.0, TILE - 8.0, 18.0, if hot { 1.0 } else { 0.7 });
-            if self.items.launch.is_empty() {
-                c.text("Click + or drop apps here", &fo.center, PAD, ay + TILE + 16.0, cw, 20.0, 0.7);
-                c.text("Right-click a tile to remove it", &fo.center, PAD, ay + TILE + 38.0, cw, 18.0, 0.4);
+            if self.items.apps().is_empty() {
+                c.text("Add apps to this profile, or drop them here", &fo.center, PAD, ay + TILE + 16.0, cw, 20.0, 0.7);
+                c.text("Right-click a tile or a profile to remove it", &fo.center, PAD, ay + TILE + 38.0, cw, 18.0, 0.4);
             }
             for i in 0..n {
-                let p = &self.items.launch[i].clone();
+                let p = &self.items.apps()[i].clone();
                 let (x, y) = self.tile_xy(i);
                 let hot = self.hover == Hover::Item(i);
                 c.rrect(x, y, TILE, TILE, 14.0, if hot { 0.14 } else { 0.06 });
@@ -2594,7 +2963,7 @@ impl Island {
         if let Some((bright, v, t)) = self.hud {
             let a = (1.4 - t.elapsed().as_secs_f32()).clamp(0.0, 0.3) / 0.3;
             let (hx, hy) = (bw - PAD - 150.0, 14.0);
-            let cc = Ctx { rt, br, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha: alpha * a, ox, oy };
+            let cc = Ctx { rt, br, tl: &tl, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha: alpha * a, ox, oy };
             cc.rrect(hx, hy, 150.0, 28.0, 14.0, 0.14);
             cc.text(if bright { "\u{E706}" } else if v <= 0.0 { "\u{E74F}" } else { "\u{E767}" }, &fo.icon, hx + 4.0, hy, 24.0, 28.0, 0.9);
             cc.rrect(hx + 32.0, hy + 12.0, 80.0, 4.0, 2.0, 0.2);
@@ -2610,7 +2979,7 @@ impl Island {
             return Ok(());
         }
         let now = Instant::now();
-        let dt = now.duration_since(self.anim_t).as_secs_f32().min(0.05);
+        let dt = now.duration_since(self.anim_t).as_secs_f32().min(0.1);
         self.anim_t = now;
         self.animating = false;
         self.anim.retain(|id, _| sessions.iter().any(|s| &s.id == id));
@@ -2624,7 +2993,7 @@ impl Island {
                 (t.0, t.1)
             };
             let (dx, dy, a) = self.ease(&s.id, sx, sy, dt);
-            let cc = Ctx { rt, br, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha: alpha * a, ox: ox + dx, oy: oy + dy };
+            let cc = Ctx { rt, br, tl: &tl, fg, acc: self.cov_cur.map(|p| (p[12], p[13], p[14])), alpha: alpha * a, ox: ox + dx, oy: oy + dy };
             if i < np {
                 self.player(rt, &cc, &fo, s, i);
             } else {
@@ -2775,6 +3144,12 @@ impl Island {
             }
         }
         if self.tab == Tab::System {
+            let cw = bw - 2.0 * PAD;
+            if (SYS_CHIP_Y..SYS_CHIP_Y + SYS_CHIP_H).contains(&y) {
+                if let Some(i) = sys_chip_layout(cw).iter().position(|(cx, w)| (PAD + cx..PAD + cx + w).contains(&x)) {
+                    return Hover::SysChip(i);
+                }
+            }
             return Hover::None;
         }
         if self.tab == Tab::Sound {
@@ -2826,6 +3201,20 @@ impl Island {
             return Hover::None;
         }
         if self.tab == Tab::Launch {
+            if (CHIP_Y..CHIP_Y + CHIP_H).contains(&y) {
+                let (chips, nx) = self.prof_layout();
+                for (i, cx, w) in chips {
+                    if (cx..cx + w).contains(&x) {
+                        return Hover::Prof(i);
+                    }
+                }
+                if (nx..nx + PROF_NEW).contains(&x) {
+                    return Hover::ProfNew;
+                }
+                if !self.items.plan().is_empty() && (bw - PAD - PROF_ALL..bw - PAD).contains(&x) {
+                    return Hover::ProfAll;
+                }
+            }
             let n = self.shown();
             for i in 0..=n {
                 let (tx, ty) = self.tile_xy(i);
@@ -2895,8 +3284,59 @@ impl Island {
     }
 
     /// Buttons only exist on the hovered row, so they are hit-tested only once it is hot.
-    fn list(&self) -> &Vec<String> {
-        &self.items.launch
+    fn list(&self) -> &[String] {
+        self.items.apps()
+    }
+
+    /// Profile chips that fit (index, x, width), always including the selected one, and the x of the "+" chip.
+    fn prof_layout(&self) -> (Vec<(usize, f32, f32)>, f32) {
+        let (bw, _) = self.cb();
+        let limit = bw - PAD - PROF_ALL - 8.0 - PROF_NEW - 4.0;
+        let sel = self.items.sel;
+        let widths: Vec<f32> = self
+            .items
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| prof_chip_w(&p.name, self.pedit && i == sel))
+            .collect();
+        let mut first = 0;
+        while first < sel && widths[first..=sel].iter().map(|w| w + 4.0).sum::<f32>() > limit {
+            first += 1;
+        }
+        let (mut x, mut v) = (PAD, Vec::new());
+        for i in first..widths.len() {
+            if i != sel && x + widths[i] > limit {
+                break;
+            }
+            v.push((i, x, widths[i]));
+            x += widths[i] + 4.0;
+        }
+        (v, x)
+    }
+
+    /// Ends renaming the selected profile.
+    fn end_pedit(&mut self) {
+        if self.pedit {
+            self.pedit = false;
+            self.items.finish_rename();
+        }
+    }
+
+    /// Opens every app of the selected profile on a worker thread, so a slow starter never stalls the island.
+    fn launch_all(&self) {
+        let plan = self.items.plan();
+        if plan.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            for p in &plan {
+                open_path(p);
+            }
+            CoUninitialize();
+        });
     }
 
     /// App picker is up (Launch "+" or Sound "+").
@@ -2931,7 +3371,7 @@ impl Island {
     /// Columns and rows of the Shelf/Launch grid for the current box.
     fn grid(&self) -> (usize, usize) {
         let (bw, bh) = self.cb();
-        ((((bw - 2.0 * PAD + 8.0) / TILE_P) as usize).max(1), (((bh - 68.0) / TILE_P) as usize).max(1))
+        ((((bw - 2.0 * PAD + 8.0) / TILE_P) as usize).max(1), (((bh - TILES_Y - 8.0) / TILE_P) as usize).max(1))
     }
 
     /// Items drawn in the grid; the slot after them is the "+" tile.
@@ -2970,13 +3410,14 @@ impl Island {
         let (bw, _) = self.cb();
         let (cols, _) = self.grid();
         let x0 = PAD + (bw - 2.0 * PAD - (cols as f32 * TILE_P - 8.0)) / 2.0;
-        (x0 + (i % cols) as f32 * TILE_P, 60.0 + (i / cols) as f32 * TILE_P)
+        (x0 + (i % cols) as f32 * TILE_P, TILES_Y + (i / cols) as f32 * TILE_P)
     }
 
     fn item_remove(&mut self, i: usize) {
-        let v = if self.tab == Tab::Shelf { &mut self.items.notes } else { &mut self.items.launch };
-        if i < v.len() {
-            v.remove(i);
+        if self.tab != Tab::Shelf {
+            self.items.remove_app(i);
+        } else if i < self.items.notes.len() {
+            self.items.notes.remove(i);
             self.items.save();
         }
     }
@@ -3021,7 +3462,14 @@ impl Island {
             self.sys.map(|s| s.disk_at).unwrap_or(now_s)
         };
         let used = m.ullTotalPhys.saturating_sub(m.ullAvailPhys);
+        if !self.perf_tried {
+            self.perf_tried = true;
+            self.perf = sysperf::Perf::new();
+        }
+        let (gpu, power) = self.perf.as_mut().map_or((None, None), |p| p.sample());
         self.sys = Some(Sys {
+            gpu,
+            power,
             cpu,
             ram: used as f32 / m.ullTotalPhys.max(1) as f32,
             ram_used: used,
@@ -3144,7 +3592,7 @@ impl Island {
                         }
                     }
                 }
-                WM_CHAR if self.mode == Mode::Open && (self.picking() || self.edit.is_some()) => {
+                WM_CHAR if self.mode == Mode::Open && (self.picking() || self.edit.is_some() || self.pedit) => {
                     let Some(ch) = char::from_u32(wp.0 as u32) else { return Some(LRESULT(0)) };
                     if self.picking() {
                         match ch {
@@ -3154,6 +3602,20 @@ impl Island {
                             _ => {}
                         }
                         self.filter_picker();
+                    } else if self.pedit {
+                        match ch {
+                            '\u{1b}' | '\r' => self.end_pedit(),
+                            c => {
+                                if let Some(p) = self.items.profiles.get_mut(self.items.sel) {
+                                    match c {
+                                        '\u{8}' => { p.name.pop(); }
+                                        c if !c.is_control() && p.name.chars().count() < NAME_MAX => p.name.push(c),
+                                        _ => {}
+                                    }
+                                }
+                                self.items.save();
+                            }
+                        }
                     } else if let Some(i) = self.edit {
                         if let Some(t) = self.items.notes.get_mut(i) {
                             match ch {
@@ -3238,6 +3700,9 @@ impl Island {
                         return Some(LRESULT(0));
                     }
                     let (x, y) = self.panel_pt(lp);
+                    if self.pedit && self.hit(x, y) != Hover::Prof(self.items.sel) {
+                        self.end_pedit();
+                    }
                     match self.hit(x, y) {
                         Hover::Scrub(i) if self.duration(i) > 0.0 => {
                             self.drag_p = i;
@@ -3255,6 +3720,7 @@ impl Island {
                             self.tab = t;
                             self.picker = false;
                             self.edit = None;
+                            self.end_pedit();
                             self.scroll_f = 0.0;
                             self.hover = Hover::None;
                             if t == Tab::Sound {
@@ -3340,6 +3806,28 @@ impl Island {
                             let _ = SetForegroundWindow(self.hwnd);
                         }
                         Hover::Add => self.pick_files(),
+                        Hover::Prof(i) => {
+                            if i == self.items.sel {
+                                self.pedit = true;
+                                let _ = SetForegroundWindow(self.hwnd); // so typing reaches the name
+                            } else {
+                                self.items.sel = i;
+                                self.items.save();
+                            }
+                        }
+                        Hover::ProfNew => {
+                            self.items.new_profile();
+                            self.pedit = true;
+                            self.hover = Hover::None;
+                            let _ = SetForegroundWindow(self.hwnd);
+                        }
+                        Hover::ProfAll => self.launch_all(),
+                        Hover::SysChip(i) => {
+                            if let Some((key, _)) = SYS_ITEMS.get(i) {
+                                self.items.toggle_sys(key);
+                                self.dirty = true;
+                            }
+                        }
                         Hover::Back => {
                             self.picker = false;
                             self.hover = Hover::None;
@@ -3418,6 +3906,11 @@ impl Island {
                                 self.items.save();
                                 self.sample_mix();
                             }
+                        } else if let Hover::Prof(i) = h {
+                            self.end_pedit();
+                            self.items.delete_profile(i);
+                            self.hover = Hover::None;
+                            self.touch();
                         } else if let Hover::Item(i) = h {
                             if self.tab == Tab::Shelf {
                                 self.edit = match self.edit {
@@ -3441,6 +3934,18 @@ impl Island {
                 }
                 WM_MOUSEWHEEL | 0x020E => {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    // Launch tab: wheel flips between profiles.
+                    if self.tab == Tab::Launch && !self.picking() {
+                        let last = self.items.profiles.len().saturating_sub(1);
+                        let sel = if delta > 0 { self.items.sel.saturating_sub(1) } else { (self.items.sel + 1).min(last) };
+                        if sel != self.items.sel {
+                            self.end_pedit();
+                            self.items.sel = sel;
+                            self.items.save();
+                            self.touch();
+                        }
+                        return Some(LRESULT(0));
+                    }
                     // Sound tab: wheel (up or right = louder) eases the hovered fader toward a target.
                     if self.tab == Tab::Sound && !self.picking() {
                         let id = match self.hover {
@@ -3752,6 +4257,11 @@ unsafe fn create_window() -> Result<HWND> {
         ..Default::default()
     };
     RegisterClassExW(&class);
+    // Keep the island's input and animation frames ahead of background work when the machine is busy.
+    {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         w!("LumenIsland"),
@@ -3847,4 +4357,182 @@ fn backdrop_lum(px: &[u8], sw: i32, sh: i32, d: f32, org: (i32, i32), size: (i32
         }
     }
     sum / n.max(1) as f32 / 255.0
+}
+
+#[cfg(test)]
+mod text_cache_tests {
+    use super::*;
+
+    unsafe fn setup() -> (TextCache, IDWriteTextFormat) {
+        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let fmt = mk(&dw, w!("Segoe UI"), 14.0, 400, DWRITE_TEXT_ALIGNMENT_LEADING).unwrap();
+        (TextCache::new(dw), fmt)
+    }
+
+    #[test]
+    fn same_text_and_box_reuses_the_layout() {
+        unsafe {
+            let (c, f) = setup();
+            let a = c.layout("CPU", &f, 80.0, 20.0).unwrap();
+            let b = c.layout("CPU", &f, 80.0, 20.0).unwrap();
+            assert_eq!(windows::core::Interface::as_raw(&a), windows::core::Interface::as_raw(&b));
+            assert_eq!(c.map.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    fn different_text_or_box_gets_its_own_layout() {
+        unsafe {
+            let (c, f) = setup();
+            c.layout("CPU", &f, 80.0, 20.0).unwrap();
+            c.layout("GPU", &f, 80.0, 20.0).unwrap();
+            c.layout("CPU", &f, 90.0, 20.0).unwrap();
+            assert_eq!(c.map.borrow().len(), 3);
+        }
+    }
+
+    #[test]
+    fn cache_is_bounded_and_clearable() {
+        unsafe {
+            let (c, f) = setup();
+            for i in 0..TextCache::MAX + 5 {
+                c.layout(&i.to_string(), &f, 50.0, 20.0).unwrap();
+            }
+            assert!(c.map.borrow().len() <= TextCache::MAX);
+            c.clear();
+            assert!(c.map.borrow().is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn items() -> Items {
+        Items { launch: Vec::new(), profiles: vec![Profile { name: "Main".into(), apps: Vec::new() }], sel: 0, mix_pins: Vec::new(), notes: Vec::new(), sys_hide: Vec::new() }
+    }
+
+    #[test]
+    fn sys_items_toggle_and_roundtrip() {
+        let mut it = items();
+        assert!(it.sys_shown("gpu"));
+        it.toggle_sys("gpu");
+        assert!(!it.sys_shown("gpu") && it.sys_shown("cpu"));
+        let back: Items = toml::from_str(&toml::to_string(&it).unwrap()).unwrap();
+        assert!(!back.sys_shown("gpu"));
+        it.toggle_sys("gpu");
+        assert!(it.sys_shown("gpu"));
+    }
+
+    #[test]
+    fn old_items_file_shows_every_readout() {
+        let it: Items = toml::from_str("notes = []").unwrap();
+        assert!(SYS_ITEMS.iter().all(|(k, _)| it.sys_shown(k)));
+    }
+
+    #[test]
+    fn sys_chips_fit_and_do_not_overlap() {
+        let cw = 598.0 - 2.0 * PAD;
+        let lay = sys_chip_layout(cw);
+        assert_eq!(lay.len(), SYS_ITEMS.len());
+        assert!(lay.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0));
+        let last = lay.last().unwrap();
+        assert!(lay[0].0 >= 0.0 && last.0 + last.1 <= cw);
+    }
+
+    fn paths(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn add_dedupes_ignoring_case_and_blanks() {
+        let mut it = items();
+        it.add(paths(&[r"C:\a.exe", r"c:\A.EXE", "  ", r"C:\b.exe"]));
+        assert_eq!(it.apps(), paths(&[r"C:\a.exe", r"C:\b.exe"]));
+    }
+
+    #[test]
+    fn add_caps_a_profile() {
+        let mut it = items();
+        it.add((0..PROFILE_CAP + 5).map(|i| format!("app{i}.exe")).collect());
+        assert_eq!(it.apps().len(), PROFILE_CAP);
+        assert_eq!(it.apps()[0], "app0.exe");
+    }
+
+    #[test]
+    fn profiles_keep_their_own_apps() {
+        let mut it = items();
+        it.add(paths(&["a.exe"]));
+        it.new_profile();
+        assert_eq!(it.sel, 1);
+        assert!(it.apps().is_empty());
+        it.add(paths(&["b.exe"]));
+        it.sel = 0;
+        assert_eq!(it.apps(), paths(&["a.exe"]));
+    }
+
+    #[test]
+    fn remove_app_ignores_out_of_range() {
+        let mut it = items();
+        it.add(paths(&["a.exe", "b.exe"]));
+        it.remove_app(9);
+        it.remove_app(0);
+        assert_eq!(it.apps(), paths(&["b.exe"]));
+    }
+
+    #[test]
+    fn plan_skips_blank_entries() {
+        let mut it = items();
+        it.profiles[0].apps = paths(&["a.exe", "", "  ", "b.exe"]);
+        assert_eq!(it.plan(), paths(&["a.exe", "b.exe"]));
+    }
+
+    #[test]
+    fn delete_keeps_one_profile_and_a_valid_selection() {
+        let mut it = items();
+        it.delete_profile(0);
+        assert_eq!(it.profiles.len(), 1);
+        it.new_profile();
+        it.new_profile();
+        assert_eq!(it.sel, 2);
+        it.delete_profile(2);
+        assert_eq!(it.sel, 1);
+        it.delete_profile(0);
+        assert_eq!((it.profiles.len(), it.sel), (1, 0));
+    }
+
+    #[test]
+    fn blank_rename_gets_a_default_name() {
+        let mut it = items();
+        it.new_profile();
+        it.finish_rename();
+        assert_eq!(it.profiles[1].name, "Profile 2");
+    }
+
+    #[test]
+    fn legacy_flat_list_moves_into_first_profile() {
+        let mut it: Items = toml::from_str("launch = [\"a.exe\", \"b.exe\"]\nmix_pins = []\nnotes = []\n").unwrap();
+        it.migrate();
+        assert!(it.launch.is_empty());
+        assert_eq!(it.profiles.len(), 1);
+        assert_eq!(it.apps(), paths(&["a.exe", "b.exe"]));
+    }
+
+    #[test]
+    fn toml_round_trip_keeps_profiles_and_selection() {
+        let mut it = items();
+        it.add(paths(&["a.exe"]));
+        it.new_profile();
+        it.profiles[1].name = "Create".into();
+        let back: Items = toml::from_str(&toml::to_string(&it).unwrap()).unwrap();
+        assert_eq!(back.profiles, it.profiles);
+        assert_eq!(back.sel, 1);
+    }
+
+    #[test]
+    fn chip_width_is_clamped() {
+        assert_eq!(prof_chip_w("", false), 56.0_f32.max(5.0 * 7.5 + 24.0));
+        assert_eq!(prof_chip_w(&"x".repeat(40), false), 150.0);
+    }
 }

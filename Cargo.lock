@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.6.8"
+version = "0.6.9"
 dependencies = [
  "mlua",
  "regex",
@@ -217,14 +217,14 @@ dependencies = [
 
 [[package]]
 name = "lumen-setup"
-version = "0.6.8"
+version = "0.6.9"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "lumen-tap"
-version = "0.6.8"
+version = "0.6.9"
 dependencies = [
  "windows",
  "windows-core",

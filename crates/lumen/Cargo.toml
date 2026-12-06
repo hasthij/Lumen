@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.6.8"
+version = "0.6.9"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "All-in-one Windows customization: desktop clock, launcher, clear taskbar"
@@ -58,6 +58,7 @@ features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_System_Performance",
   "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
