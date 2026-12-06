@@ -1747,7 +1747,7 @@ impl Island {
             return false;
         }
         // Slower, springier morph: the pill stretches out and settles with a little bounce.
-        let omega = 6.0 / (self.cfg.animation_ms.max(1) as f32 * 2.6 / 1000.0);
+        let omega = 6.0 / (self.cfg.animation_ms.max(1) as f32 * 1.9 / 1000.0);
         let zeta = if self.cfg.animation == "liquid" { 0.42 } else { 0.68 };
         let mut left = dt;
         while left > 0.0 {
@@ -1828,7 +1828,7 @@ impl Island {
         self.press_t = b;
         // Tab slide/fade-in.
         if self.tab_a < 1.0 {
-            self.tab_a = if instant { 1.0 } else { (self.tab_a + dt / 0.26).min(1.0) };
+            self.tab_a = if instant { 1.0 } else { (self.tab_a + dt / 0.2).min(1.0) };
             moving = true;
         }
         // Smooth scroll: chase the target row offset exponentially.
@@ -1837,7 +1837,7 @@ impl Island {
             if instant {
                 self.scroll_f = tgt;
             } else {
-                self.scroll_f += (tgt - self.scroll_f) * (1.0 - (-dt * 16.0).exp());
+                self.scroll_f += (tgt - self.scroll_f) * (1.0 - (-dt * 20.0).exp());
                 if (tgt - self.scroll_f).abs() < 0.01 {
                     self.scroll_f = tgt;
                 }
@@ -3011,7 +3011,7 @@ impl Island {
         if inst {
             *e = (tx, ty, 1.0);
         } else {
-            let k = 1.0 - (-dt * 14.0).exp();
+            let k = 1.0 - (-dt * 18.0).exp();
             e.0 += (tx - e.0) * k;
             e.1 += (ty - e.1) * k;
             e.2 += (1.0 - e.2) * k;
