@@ -27,7 +27,6 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Appearance, LauncherConfig};
@@ -141,7 +140,7 @@ impl Launcher {
         if self.visible {
             self.hide();
         } else {
-            if from_hotkey && self.cfg.ignore_in_fullscreen && fullscreen_in_front() {
+            if from_hotkey && self.cfg.ignore_in_fullscreen && crate::fullscreen::any() {
                 crate::info!("launcher hotkey ignored: fullscreen app in front");
                 return;
             }
@@ -819,39 +818,6 @@ fn pump(ms: u64) {
             }
         }
         std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// A game or presentation is in front, so the hotkey should do nothing.
-pub fn fullscreen_in_front() -> bool {
-    unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                return true;
-            }
-        }
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == GetShellWindow() || fg == GetDesktopWindow() {
-            return false;
-        }
-        let mut class = [0u16; 64];
-        let n = GetClassNameW(fg, &mut class) as usize;
-        let class = String::from_utf16_lossy(&class[..n]);
-        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
-            return false;
-        }
-        // Borderless fullscreen games: no caption and the window covers the whole monitor.
-        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        if style & WS_CAPTION.0 == WS_CAPTION.0 {
-            return false;
-        }
-        let mut r = RECT::default();
-        let _ = GetWindowRect(fg, &mut r);
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut info);
-        let m = info.rcMonitor;
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
 }
 

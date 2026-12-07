@@ -46,7 +46,7 @@ fn send_paste() {
     });
 }
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::IslandConfig;
@@ -981,7 +981,7 @@ pub struct Island {
     own_seq: u32,
     worker: Option<media::Worker>,
     last_tick: Instant,
-    /// An exclusive-fullscreen game is running: stay hidden, never touch its screen.
+    /// A fullscreen game is in front: stay hidden, never touch its screen.
     exclusive_fs: bool,
     fs_checked: Instant,
     last_draw: Instant,
@@ -1853,7 +1853,7 @@ impl Island {
         self.last_tick = now;
         if now.duration_since(self.fs_checked) >= Duration::from_millis(500) {
             self.fs_checked = now;
-            self.exclusive_fs = unsafe { SHQueryUserNotificationState() }.map(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN).unwrap_or(false);
+            self.exclusive_fs = crate::fullscreen::any();
         }
         if self.exclusive_fs {
             // Windows over an exclusive-fullscreen game make it flicker or drop out of fullscreen.
@@ -1976,10 +1976,7 @@ impl Island {
         match self.mode {
             Mode::Hidden => {
                 if near && !down {
-                    let busy = SHQueryUserNotificationState()
-                        .map(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE)
-                        .unwrap_or(false);
-                    if !busy {
+                    if !crate::fullscreen::any() {
                         self.peek_since = now;
                         self.set_mode(Mode::Peek);
                     }

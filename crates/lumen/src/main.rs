@@ -9,6 +9,7 @@ mod app;
 mod autostart;
 mod clock;
 mod config;
+mod fullscreen;
 mod gfx;
 mod gridview;
 mod movebar;

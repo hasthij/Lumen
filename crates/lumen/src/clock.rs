@@ -220,6 +220,12 @@ impl Clock {
 
     /// Redraws if the visible text changed (or `force`). Returns ms until the next tick.
     pub fn tick(&mut self, force: bool) -> u32 {
+        // Skins can be raised above windows; nothing may stay on screen or draw over a game.
+        if crate::fullscreen::any() {
+            self.hide();
+            self.last_key.clear();
+            return FULLSCREEN_POLL_MS;
+        }
         if self.skin.as_ref().is_some_and(|s| s.changed_on_disk()) {
             crate::info!("skin changed on disk, reloading");
             self.reload();
@@ -503,6 +509,8 @@ unsafe fn create_window(pos: POINT) -> Result<HWND> {
 }
 
 /// Window flags kept in GWLP_USERDATA, so the window procedure needs no module state.
+/// How often a hidden skin checks whether the fullscreen app is gone.
+const FULLSCREEN_POLL_MS: u32 = 500;
 const FLAG_MOVING: isize = 1;
 const FLAG_RAISED: isize = 2;
 

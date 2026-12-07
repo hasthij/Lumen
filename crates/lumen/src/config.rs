@@ -19,6 +19,8 @@ pub struct Config {
     pub skin_grid: bool,
     /// Lets skins download web pages (WebParser measures). Off keeps every skin offline.
     pub skin_web: bool,
+    /// Hide the island, notifications, skins and launcher hotkey while a game or other fullscreen app is in front.
+    pub pause_in_fullscreen: bool,
     /// The skin last picked in the settings window, so it stays selected next time.
     pub last_skin: String,
     pub launcher: LauncherConfig,
@@ -395,6 +397,7 @@ impl Default for Config {
             skins: Vec::new(),
             skin_grid: true,
             skin_web: true,
+            pause_in_fullscreen: true,
             last_skin: String::new(),
             launcher: LauncherConfig::default(),
             appearance: Appearance::default(),

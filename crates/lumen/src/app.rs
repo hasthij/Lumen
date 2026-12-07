@@ -364,6 +364,7 @@ impl App {
             }
         }
         crate::rainmeter::measure::allow_web(self.cfg.skin_web);
+        crate::fullscreen::set_enabled(self.cfg.pause_in_fullscreen);
         for c in self.skins.iter_mut() {
             c.set_grid(self.cfg.skin_grid);
         }

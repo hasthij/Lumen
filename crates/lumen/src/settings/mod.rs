@@ -166,6 +166,7 @@ enum Hit {
     MoveClock,
     SkinGrid,
     SkinWeb,
+    PauseInFullscreen,
     ResetClock,
     Expand(String),
     SkinToggle(String),
@@ -826,6 +827,10 @@ impl Settings {
                 self.cfg.skin_web = !self.cfg.skin_web;
                 self.commit_config();
             }
+            Hit::PauseInFullscreen => {
+                self.cfg.pause_in_fullscreen = !self.cfg.pause_in_fullscreen;
+                self.commit_config();
+            }
             Hit::ResetClock => {
                 if let Some(k) = self.sel_mut() {
                     k.x = None;
@@ -1416,6 +1421,11 @@ impl Settings {
         y = self.section("Startup", y);
         self.card(y, 68.0, Some(('\u{E7E8}', None)), "Start with Windows", "Open Lumen when you sign in");
         self.toggle(RIGHT, y + 34.0, self.status.autostart, Hit::Autostart, true);
+        y += 68.0 + 24.0;
+
+        y = self.section("Games", y);
+        self.card(y, 68.0, Some(('\u{E7FC}', None)), "Pause in fullscreen", "Hide the island, notifications and skins while a game is fullscreen");
+        self.toggle(RIGHT, y + 34.0, self.cfg.pause_in_fullscreen, Hit::PauseInFullscreen, true);
         y += 68.0 + 24.0;
 
         y = self.section("Modules", y);
