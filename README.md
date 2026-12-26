@@ -39,4 +39,4 @@ Useful switches: `--settings`, `--launcher`, `--restore`, `--uninstall`. The `de
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).

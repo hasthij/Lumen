@@ -2,7 +2,7 @@
 name = "lumen"
 version = "0.7.1"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "Apache-2.0"
 description = "All-in-one Windows customization: desktop clock, launcher, clear taskbar"
 
 [features]

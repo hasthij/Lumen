@@ -2,7 +2,7 @@
 name = "lumen-setup"
 version = "0.7.1"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "Apache-2.0"
 description = "Installer and uninstaller for Lumen (one self-contained exe)"
 
 [dependencies.windows]

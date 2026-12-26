@@ -2080,7 +2080,7 @@ impl Settings {
         let apps = format!("{} apps indexed for the launcher", self.status.apps);
         self.card(y, 68.0, Some(('\u{E71D}', None)), "App index", &apps);
         y += 72.0;
-        self.card(y, 68.0, Some(('\u{E8D7}', None)), "License", "GNU GPL v3 or later");
+        self.card(y, 68.0, Some(('\u{E8D7}', None)), "License", "Apache License 2.0");
         y + 68.0
     }
 }
