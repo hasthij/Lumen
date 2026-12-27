@@ -46,11 +46,31 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 static CHECKED_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 static START: OnceLock<Instant> = OnceLock::new();
+/// Checks only report exclusive games until this time; `u64::MAX` while suspended. See `set_suspended`.
+static SUSPENDED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Windows needs a moment to notice that Lumen's own overlay is gone.
+const RESUME_GRACE_MS: u64 = 1_000;
 
 /// Applies the General-page setting; takes effect on the next check.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     CHECKED_MS.store(u64::MAX, Ordering::Relaxed);
+}
+
+/// While skins are being moved Lumen covers the screen with its own grid, which Windows reports
+/// as a fullscreen app. Suspended, that overlay can't make Lumen hide its own windows.
+pub fn set_suspended(on: bool) {
+    let was = SUSPENDED_UNTIL_MS.load(Ordering::Relaxed) == u64::MAX;
+    if was == on {
+        return;
+    }
+    SUSPENDED_UNTIL_MS.store(if on { u64::MAX } else { now_ms() + RESUME_GRACE_MS }, Ordering::Relaxed);
+    CHECKED_MS.store(u64::MAX, Ordering::Relaxed);
+}
+
+fn now_ms() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// Something is fullscreen in front: Lumen's floating windows must hide and stop drawing.
@@ -68,15 +88,24 @@ pub fn level() -> Level {
     if !ENABLED.load(Ordering::Relaxed) {
         return Level::None;
     }
-    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let now = now_ms();
     let last = CHECKED_MS.load(Ordering::Relaxed);
     if last == u64::MAX || now.saturating_sub(last) >= CACHE_MS {
-        let l = probe();
+        let l = reported(probe(), now < SUSPENDED_UNTIL_MS.load(Ordering::Relaxed));
         LEVEL.store(l as u8, Ordering::Relaxed);
         CHECKED_MS.store(now, Ordering::Relaxed);
         return l;
     }
     Level::from_u8(LEVEL.load(Ordering::Relaxed))
+}
+
+/// Lumen's own grid can look like a covering window, but never like an exclusive game.
+fn reported(found: Level, suspended: bool) -> Level {
+    if suspended && found < Level::Exclusive {
+        Level::None
+    } else {
+        found
+    }
 }
 
 fn probe() -> Level {
@@ -161,6 +190,21 @@ mod tests {
         let mon = rect(1920, 0, 3840, 1080);
         assert!(covers(rect(1920, 0, 3840, 1080), mon));
         assert!(!covers(rect(0, 0, 1920, 1080), mon));
+    }
+
+    #[test]
+    fn suspended_checks_ignore_covering_windows_and_resume_after_a_grace_period() {
+        assert_eq!(reported(Level::Covering, true), Level::None);
+        assert_eq!(reported(Level::Exclusive, true), Level::Exclusive);
+        assert_eq!(reported(Level::Covering, false), Level::Covering);
+        set_suspended(true);
+        assert_eq!(SUSPENDED_UNTIL_MS.load(Ordering::Relaxed), u64::MAX);
+        set_suspended(false);
+        let until = SUSPENDED_UNTIL_MS.load(Ordering::Relaxed);
+        assert!(until <= now_ms() + RESUME_GRACE_MS, "checks must come back on their own");
+        // Resuming again must not push the grace period further out.
+        set_suspended(false);
+        assert_eq!(SUSPENDED_UNTIL_MS.load(Ordering::Relaxed), until);
     }
 
     #[test]

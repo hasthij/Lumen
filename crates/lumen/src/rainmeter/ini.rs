@@ -65,8 +65,8 @@ impl Ini {
     }
 }
 
-/// Decodes a text file the way Rainmeter does: UTF-16 LE/BE by BOM, otherwise UTF-8
-/// (lossy, so a stray ANSI byte never stops a skin from loading).
+/// Decodes a text file the way Rainmeter does: UTF-16 LE/BE by BOM, otherwise UTF-8,
+/// or the system's ANSI code page when the bytes are not valid UTF-8 (many older skins).
 pub fn decode(bytes: &[u8]) -> String {
     let utf16 = |b: &[u8], le: bool| {
         let units: Vec<u16> = b
@@ -79,7 +79,24 @@ pub fn decode(bytes: &[u8]) -> String {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
         [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        _ => std::str::from_utf8(bytes).map(str::to_string).unwrap_or_else(|_| decode_ansi(bytes)),
+    }
+}
+
+fn decode_ansi(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{GetACP, MultiByteToWideChar, CP_UTF8, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    const WINDOWS_1252: u32 = 1252;
+    unsafe {
+        // With the "use UTF-8 worldwide" option on, the system code page can't be the right one.
+        let page = Some(GetACP()).filter(|p| *p != CP_UTF8).unwrap_or(WINDOWS_1252);
+        let len = MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        let mut wide = vec![0u16; len.max(0) as usize];
+        let written = MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut wide));
+        if written <= 0 {
+            crate::warn!("could not read text as code page {page}");
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16_lossy(&wide[..written as usize])
     }
 }
 

@@ -20,7 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 use crate::rainmeter::skin::{Item, Rgba, Scene, TextStyle};
 
-/// One font file loaded into its own collection, so we know exactly which file a face is.
+/// Side of the box text is laid out in: big enough that nothing ever wraps.
+const LAYOUT_BOX: f32 = 16384.0;
+
+/// One face of a font file loaded into its own collection, so we know exactly which file it is from.
 struct FontFile {
     collection: IDWriteFontCollection1,
     family: String,
@@ -94,22 +97,39 @@ impl Fonts {
 
     fn add_file(&mut self, path: &Path) {
         match unsafe { self.load_file(path) } {
-            Ok(f) => {
-                crate::info!("font {} -> '{}' w{} ({})", path.display(), f.family, f.weight.0, f.names.join(" | "));
-                self.files.push(f);
+            Ok(faces) => {
+                for f in &faces {
+                    crate::info!("font {} -> '{}' w{} ({})", path.display(), f.family, f.weight.0, f.names.join(" | "));
+                }
+                self.files.extend(faces);
             }
             Err(e) => crate::warn!("could not load font {}: {e}", path.display()),
         }
     }
 
-    unsafe fn load_file(&self, path: &Path) -> Result<FontFile> {
+    /// Every face in a font file; collections (.ttc) and variable fonts have several.
+    unsafe fn load_file(&self, path: &Path) -> Result<Vec<FontFile>> {
         let file = self.dwrite.CreateFontFileReference(&HSTRING::from(path.as_os_str()), None)?;
         let builder: IDWriteFontSetBuilder1 = self.dwrite.CreateFontSetBuilder()?.cast()?;
         builder.AddFontFile(&file)?;
         let set = builder.CreateFontSet()?;
         let collection = self.dwrite.CreateFontCollectionFromFontSet(&set)?;
-        let family = collection.GetFontFamily(0)?;
-        let font = family.GetFont(0)?;
+        let mut faces = Vec::new();
+        for i in 0..collection.GetFontFamilyCount() {
+            let family = collection.GetFontFamily(i)?;
+            for j in 0..family.GetFontCount() {
+                let font = family.GetFont(j)?;
+                // Skip the bold and slanted faces DirectWrite makes up itself.
+                if font.GetSimulations() == DWRITE_FONT_SIMULATIONS_NONE {
+                    let stem = path.file_stem().filter(|_| faces.is_empty());
+                    faces.push(Self::face(&collection, &family, &font, stem)?);
+                }
+            }
+        }
+        Ok(faces)
+    }
+
+    unsafe fn face(collection: &IDWriteFontCollection1, family: &IDWriteFontFamily, font: &IDWriteFont, stem: Option<&std::ffi::OsStr>) -> Result<FontFile> {
         let family_name = first_string(&family.GetFamilyNames()?).unwrap_or_default();
 
         let mut names = all_strings(&family.GetFamilyNames()?);
@@ -127,14 +147,14 @@ impl Fonts {
                 }
             }
         }
-        if let Some(stem) = path.file_stem() {
+        if let Some(stem) = stem {
             names.push(stem.to_string_lossy().into_owned());
         }
         let mut names: Vec<String> = names.into_iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
         names.dedup();
 
         Ok(FontFile {
-            collection,
+            collection: collection.clone(),
             family: family_name,
             weight: font.GetWeight(),
             style: font.GetStyle(),
@@ -158,7 +178,9 @@ impl Fonts {
         let skin_font = self
             .files
             .iter()
-            .find(|f| f.family.to_lowercase() == face)
+            .filter(|f| f.family.to_lowercase() == face)
+            // A family often comes as one file per weight.
+            .min_by_key(|f| ((f.style != DWRITE_FONT_STYLE_NORMAL) != style.italic, (f.weight.0 - want_weight.0).abs()))
             .map(|f| (f, false))
             .or_else(|| self.files.iter().find(|f| f.names.iter().any(|n| n == face)).map(|f| (f, true)));
 
@@ -218,7 +240,7 @@ impl Fonts {
         let format = self.format(style)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let layout = self.dwrite.CreateTextLayout(&wide, &format, 16384.0, 16384.0)?;
+            let layout = self.dwrite.CreateTextLayout(&wide, &format, LAYOUT_BOX, LAYOUT_BOX)?;
             if style.spacing != [0.0; 3] {
                 let l1: IDWriteTextLayout1 = layout.cast()?;
                 let range = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
@@ -238,6 +260,55 @@ impl Fonts {
             Err(_) => (0.0, 0.0),
         }
     }
+
+    /// Left, top, right and bottom of what a string really draws, from where its box starts.
+    /// Glyphs of many skin fonts reach outside the box that `measure` reports.
+    pub fn ink(&mut self, text: &str, style: &TextStyle) -> Option<[f32; 4]> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let over = unsafe { self.layout(text, style).ok()?.GetOverhangMetrics().ok()? };
+        Some([-over.left, -over.top, LAYOUT_BOX + over.right, LAYOUT_BOX + over.bottom])
+    }
+}
+
+/// When a picture file last changed. None for app icons and missing files.
+pub fn picture_time(path: &str) -> Option<std::time::SystemTime> {
+    if path.starts_with("icon:") {
+        return None;
+    }
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Pixel size of a picture file, remembered until the file changes. None if it can't be read.
+pub fn picture_size(path: &str) -> Option<(f32, f32)> {
+    type Known = HashMap<String, (std::time::SystemTime, Option<(f32, f32)>)>;
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Known> = Default::default();
+    }
+    let modified = picture_time(path)?;
+    if let Some(size) = KNOWN.with_borrow(|k| k.get(path).filter(|(at, _)| *at == modified).map(|(_, size)| *size)) {
+        return size;
+    }
+    let read = || -> Result<(f32, f32)> {
+        unsafe {
+            let wic: IWICImagingFactory = windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER)?;
+            let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+            let (mut w, mut h) = (0u32, 0u32);
+            decoder.GetFrame(0)?.GetSize(&mut w, &mut h)?;
+            Ok((w as f32, h as f32))
+        }
+    };
+    let size = match read() {
+        Ok((w, h)) if w > 0.0 && h > 0.0 => Some((w, h)),
+        Ok(_) => None,
+        Err(e) => {
+            crate::warn!("could not read the size of {path}: {e}");
+            None
+        }
+    };
+    KNOWN.with_borrow_mut(|k| k.insert(path.to_string(), (modified, size)));
+    size
 }
 
 fn is_font(p: &Path) -> bool {
@@ -269,8 +340,9 @@ pub struct LayeredSurface {
     target: Option<ID2D1DCRenderTarget>,
     dc: HDC,
     bitmap: HBITMAP,
-    /// Decoded pictures (key: path and tint), made for the current render target.
-    images: HashMap<String, Option<ID2D1Bitmap>>,
+    /// Decoded pictures (key: path and tint) and when their file was last changed, made for the
+    /// current render target.
+    images: HashMap<String, (Option<std::time::SystemTime>, Option<ID2D1Bitmap>)>,
     wic: Option<IWICImagingFactory>,
     bits: *mut u8,
     old: HGDIOBJ,
@@ -390,11 +462,12 @@ impl LayeredSurface {
         Ok((self.width, self.height, pixels))
     }
 
-    /// A picture file as a Direct2D bitmap, multiplied by `tint`. Cached; a file that can't be
-    /// read is remembered as missing so it isn't retried every draw.
+    /// A picture file as a Direct2D bitmap, multiplied by `tint`. Cached until the
+    /// file changes; one that can't be read is remembered so it isn't retried every draw.
     unsafe fn image(&mut self, target: &ID2D1DCRenderTarget, path: &str, tint: &Rgba) -> Option<ID2D1Bitmap> {
         let key = format!("{path}|{:.2},{:.2},{:.2}", tint[0], tint[1], tint[2]);
-        if let Some(b) = self.images.get(&key) {
+        let changed = picture_time(path);
+        if let Some((_, b)) = self.images.get(&key).filter(|(at, _)| *at == changed) {
             return b.clone();
         }
         if self.wic.is_none() {
@@ -435,7 +508,7 @@ impl LayeredSurface {
         if bitmap.is_none() {
             crate::warn!("could not load image {path}");
         }
-        self.images.insert(key, bitmap.clone());
+        self.images.insert(key, (changed, bitmap.clone()));
         bitmap
     }
 

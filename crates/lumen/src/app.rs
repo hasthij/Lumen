@@ -121,6 +121,10 @@ const TIMER_TRIM: usize = 2;
 const TIMER_HOTKEY_RETRY: usize = 3;
 const TIMER_TASKBAR: usize = 4;
 const TIMER_TASKBAR_ATTACH: usize = 5;
+// 6 is taskbar::TAP_RETRY_TIMER.
+const TIMER_DESKTOP: usize = 7;
+/// Explorer reorders its desktop windows shortly after it takes the foreground.
+const DESKTOP_SETTLE_MS: u32 = 250;
 const HOTKEY_LAUNCHER: i32 = 1;
 
 const CMD_CLOCK: usize = 100;
@@ -304,6 +308,10 @@ impl App {
     /// desktop shown (settings and other windows out of the way). All undone when moving ends.
     fn update_grid_overlay(&mut self) {
         let moving = self.skins.iter().any(|c| c.moving());
+        if moving {
+            // Before the grid exists: it covers the screen and must not count as a fullscreen app.
+            crate::fullscreen::set_suspended(true);
+        }
         if self.cfg.skin_grid && moving {
             if self.grid_overlay.is_none() {
                 match crate::gridview::GridOverlay::show() {
@@ -332,6 +340,17 @@ impl App {
             if let Some(s) = &self.settings {
                 s.focus();
             }
+        }
+        if moving {
+            // Order from the top: Done bar, skins being moved, grid.
+            for c in self.skins.iter().filter(|c| c.moving()) {
+                c.place();
+            }
+            if let Some(b) = &self.move_bar {
+                b.raise();
+            }
+        } else {
+            crate::fullscreen::set_suspended(false);
         }
     }
 
@@ -761,6 +780,9 @@ impl App {
                     for c in self.skins.iter_mut() {
                         c.set_desktop_in_front(front);
                     }
+                    if front {
+                        unsafe { SetTimer(self.hwnd, TIMER_DESKTOP, DESKTOP_SETTLE_MS, None) };
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -834,6 +856,14 @@ impl App {
                             t.update();
                         }
                         self.refresh_settings();
+                    }
+                    TIMER_DESKTOP => {
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, TIMER_DESKTOP);
+                        }
+                        for c in self.skins.iter().filter(|c| c.desktop_in_front() && !c.moving()) {
+                            c.place();
+                        }
                     }
                     TIMER_HOTKEY_RETRY => {
                         if self.launcher.is_some() {

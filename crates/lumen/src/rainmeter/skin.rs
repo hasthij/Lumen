@@ -83,6 +83,81 @@ pub struct Scene {
     pub hits: Vec<Hit>,
     pub width: u32,
     pub height: u32,
+    /// Where the skin's 0,0 lies from the window's top-left corner, as whole pixels of 0 or
+    /// less: text may reach over the skin's left and top edge, and the window grows to show it.
+    pub origin: (f32, f32),
+    /// SkinWidth / SkinHeight set that side of the window, so it never grows.
+    pub fixed: (bool, bool),
+}
+
+impl Scene {
+    /// Widens the scene to `[left, top, right, bottom]`, sides fixed by SkinWidth/SkinHeight
+    /// excepted. Everything moves along when the left or top edge does.
+    fn grow_to(&mut self, area: [f32; 4]) {
+        let dx = if self.fixed.0 { 0.0 } else { (-area[0].floor()).max(0.0) };
+        let dy = if self.fixed.1 { 0.0 } else { (-area[1].floor()).max(0.0) };
+        if !self.fixed.0 {
+            self.width = (self.width as f32).max(area[2].ceil()) as u32 + dx as u32;
+        }
+        if !self.fixed.1 {
+            self.height = (self.height as f32).max(area[3].ceil()) as u32 + dy as u32;
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.origin.0 -= dx;
+        self.origin.1 -= dy;
+        for item in &mut self.items {
+            item.shift(dx, dy);
+        }
+        for hit in &mut self.hits {
+            hit.x += dx;
+            hit.y += dy;
+        }
+    }
+
+    /// Makes room for glyphs that reach outside their text box (italics, tight or decorative
+    /// fonts). `ink` gives a string's drawn edges relative to where its box starts. Text the
+    /// skin itself places over the left edge, like a ticker, stays cut there.
+    pub fn grow_to_ink(&mut self, ink: &mut dyn FnMut(&str, &TextStyle) -> Option<[f32; 4]>) {
+        let mut area = [0f32; 4];
+        for item in &self.items {
+            let Item::Text { text, style, x, y, stretch, .. } = item else { continue };
+            let Some([l, t, r, b]) = ink(text, style) else { continue };
+            let (left, top, right, bottom) = (x + l * stretch, y + t, x + r * stretch, y + b);
+            if *x >= 0.0 {
+                area[0] = area[0].min(left);
+            }
+            // A line pulled up to hide its font's leading may lose a sliver of the digits.
+            if top + bottom > 0.0 {
+                area[1] = area[1].min(top);
+            }
+            area[2] = area[2].max(right);
+            area[3] = area[3].max(bottom);
+        }
+        self.grow_to(area);
+    }
+}
+
+impl Item {
+    fn shift(&mut self, dx: f32, dy: f32) {
+        match self {
+            Item::Text { x, y, .. } | Item::Image { x, y, .. } | Item::Rect { x, y, .. } | Item::GradFill { x, y, .. } | Item::Glass { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+            Item::Ellipse { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+            Item::Line { x1, y1, x2, y2, .. } => {
+                *x1 += dx;
+                *x2 += dx;
+                *y1 += dy;
+                *y2 += dy;
+            }
+        }
+    }
 }
 
 struct Measure {
@@ -213,6 +288,10 @@ pub struct Skin {
     disabled_measures: std::cell::RefCell<std::collections::HashSet<String>>,
     measures: HashMap<String, Measure>,
     meters: Vec<Section>,
+    /// The `[Rainmeter]` section, for SkinWidth and SkinHeight.
+    window: Option<Section>,
+    /// ClipString results by meter name, with what they were made from; wrapping is slow.
+    clipped: std::cell::RefCell<HashMap<String, (ClipInput, String)>>,
     /// Files whose change should trigger a reload, with the mtime seen at load.
     watched: Vec<(PathBuf, Option<SystemTime>)>,
     pub needs_seconds: bool,
@@ -259,9 +338,11 @@ impl Skin {
             live_vars: Default::default(),
             option_overrides: Default::default(),
             hidden_meters: Default::default(),
+            clipped: Default::default(),
             disabled_measures: Default::default(),
             measures: HashMap::new(),
             meters: Vec::new(),
+            window: None,
             watched: vec![(file.clone(), mtime(&file))],
             needs_seconds: false,
             geo: Default::default(),
@@ -282,7 +363,11 @@ impl Skin {
 
         let mut unsupported = Vec::new();
         for s in sections {
-            if s.name.eq_ignore_ascii_case("Variables") || s.name.eq_ignore_ascii_case("Rainmeter") || s.name.eq_ignore_ascii_case("Metadata") {
+            if s.name.eq_ignore_ascii_case("Rainmeter") {
+                skin.window = Some(s);
+                continue;
+            }
+            if s.name.eq_ignore_ascii_case("Variables") || s.name.eq_ignore_ascii_case("Metadata") {
                 continue;
             }
             if let Some(kind) = s.get("Measure") {
@@ -987,6 +1072,7 @@ impl Skin {
         // Previous meter's anchor and size, for relative positioning.
         let (mut px, mut py, mut pw, mut ph) = (0i32, 0i32, 0i32, 0i32);
         let (mut max_r, mut max_b) = (0f32, 0f32);
+        let (mut min_l, mut min_t) = (0f32, 0f32);
         // Graphs take one sample a second, however often the scene is laid out.
         let tick = self.history_at.get().map_or(true, |t| t.elapsed() >= std::time::Duration::from_millis(900));
         if tick {
@@ -1003,45 +1089,73 @@ impl Skin {
             let x = self.position(m, "X", px, pw);
             let y = self.position(m, "Y", py, ph);
             let (w, h);
+            // Top-left corner of the meter's box; an aligned string's differs from its X/Y.
+            let mut corner = (x as f32, y as f32);
             let solid = self.opt(m, "SolidColor").and_then(|c| parse_color(&c)).filter(|c| c[3] > 0.0);
 
             match kind.as_str() {
                 "string" => {
                     let style = self.text_style(m);
-                    let text = self.meter_text(m, now);
+                    let text = self.clip_string(m, self.meter_text(m, now), &style, measure);
                     let (tw, th) = if text.is_empty() { (0.0, 0.0) } else { measure(&text, &style) };
                     let stretch = self.opt(m, "TransformationMatrix").and_then(|t| t.split(';').next().and_then(|a| self.eval(a))).map_or(1.0, |v| v as f32).max(0.05);
-                    let align = match self.opt(m, "StringAlign").unwrap_or_default().to_ascii_lowercase() {
-                        a if a.starts_with("center") => Align::Center,
-                        a if a.starts_with("right") => Align::Right,
-                        _ => Align::Left,
-                    };
-                    let left = match align {
-                        Align::Left => x as f32,
-                        Align::Center => x as f32 - tw / 2.0,
-                        Align::Right => x as f32 - tw,
-                    };
+                    let (across, down) = string_align(&self.opt(m, "StringAlign").unwrap_or_default());
+                    let (left, top) = (aligned(x as f32, tw, across), aligned(y as f32, th, down));
                     // A set W/H is the meter's size for layout, even when its text is empty or shorter.
                     w = if self.opt(m, "W").is_some() { self.num(m, "W", tw as f64) as i32 } else { tw.ceil() as i32 };
                     h = if self.opt(m, "H").is_some() { self.num(m, "H", th as f64) as i32 } else { th.ceil() as i32 };
+                    corner = (aligned(x as f32, w as f32, across), aligned(y as f32, h as f32, down));
                     if !hidden {
+                        // Aligning may push text over the skin's edge; a meter that itself starts
+                        // outside is meant to be cut.
+                        let mut room = |l: f32, t: f32, r: f32, b: f32| {
+                            if x >= 0 {
+                                min_l = min_l.min(l);
+                            }
+                            if y >= 0 {
+                                min_t = min_t.min(t);
+                            }
+                            max_r = max_r.max(r);
+                            max_b = max_b.max(b);
+                        };
                         if let Some(c) = solid {
                             let (bw, bh) = (self.num(m, "W", tw as f64) as f32, self.num(m, "H", th as f64) as f32);
-                            scene.items.push(Item::Rect { x: left, y: y as f32, w: bw, h: bh, radius: 0.0, fill: c, stroke: [0.0; 4], stroke_width: 0.0 });
+                            room(corner.0, corner.1, corner.0 + bw, corner.1 + bh);
+                            scene.items.push(Item::Rect { x: corner.0, y: corner.1, w: bw, h: bh, radius: 0.0, fill: c, stroke: [0.0; 4], stroke_width: 0.0 });
                         }
                         if !text.is_empty() {
                             let color = self.color(&self.inline_color(m).or_else(|| self.opt(m, "FontColor")).unwrap_or_default(), [0.0, 0.0, 0.0, 1.0]);
-                            max_r = max_r.max(left + tw * stretch);
-                            max_b = max_b.max(y as f32 + th);
-                            scene.items.push(Item::Text { text, style, color, x: left, y: y as f32, stretch });
+                            room(left, top, left + tw * stretch, top + th);
+                            if across == Align::Left || !text.contains('\n') {
+                                scene.items.push(Item::Text { text, style, color, x: left, y: top, stretch });
+                            } else {
+                                // Every line is centred or right-aligned on its own.
+                                let line_h = th / text.split('\n').count() as f32;
+                                for (i, line) in text.split('\n').enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+                                    let line = line.trim_end();
+                                    let at = aligned(x as f32, measure(line, &style).0, across);
+                                    scene.items.push(Item::Text { text: line.to_string(), style: style.clone(), color, x: at, y: top + i as f32 * line_h, stretch });
+                                }
+                            }
                         }
                     }
                 }
                 "image" => {
-                    let iw = self.num(m, "W", 0.0) as f32;
-                    let ih = self.num(m, "H", 0.0) as f32;
-                    // Icons are square when only a width is given; the picture keeps its own
-                    // proportions when it is drawn, so this only matters for layout references.
+                    let mut iw = self.num(m, "W", 0.0) as f32;
+                    let mut ih = self.num(m, "H", 0.0) as f32;
+                    let path = self.image_path(m, now);
+                    let keep_ratio = self.num(m, "PreserveAspectRatio", 0.0) == 1.0;
+                    let natural = if iw > 0.0 && ih > 0.0 && !keep_ratio { None } else { path.as_deref().and_then(crate::gfx::picture_size) };
+                    if let Some((nw, nh)) = natural {
+                        (iw, ih) = match (iw > 0.0, ih > 0.0) {
+                            (false, false) => (nw, nh),
+                            (true, false) => (iw, iw * nh / nw),
+                            (false, true) => (ih * nw / nh, ih),
+                            (true, true) => (iw, ih),
+                        };
+                    }
+                    // Icons are square when only a width is given, and so is a picture whose
+                    // size can't be read.
                     w = iw.round() as i32;
                     h = if ih > 0.0 { ih.round() as i32 } else { iw.round() as i32 };
                     if !hidden {
@@ -1050,19 +1164,23 @@ impl Skin {
                             max_r = max_r.max(x as f32 + iw);
                             max_b = max_b.max(y as f32 + ih);
                         }
-                        if let Some(name) = self.opt(m, "ImageName").map(|n| self.expand_sections(&n, now)).filter(|n| !n.trim().is_empty()) {
-                            let mut path = PathBuf::from(name.trim());
-                            if path.is_relative() {
-                                let base = self.opt(m, "ImagePath").map(PathBuf::from).or_else(|| self.file.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-                                path = base.join(path);
-                            }
+                        if let Some(path) = path {
                             let alpha = self.num(m, "ImageAlpha", 255.0).clamp(0.0, 255.0) as f32 / 255.0;
                             let tint = self.opt(m, "ImageTint").and_then(|t| parse_color(&t)).unwrap_or([1.0; 4]);
                             if iw > 0.0 {
                                 max_r = max_r.max(x as f32 + iw);
                                 max_b = max_b.max(y as f32 + if ih > 0.0 { ih } else { iw });
                             }
-                            scene.items.push(Item::Image { path: path.display().to_string(), x: x as f32, y: y as f32, w: iw, h: ih, alpha, tint });
+                            // PreserveAspectRatio=1 fits the whole picture inside the meter, centred.
+                            let (dw, dh) = match natural {
+                                Some((nw, nh)) if keep_ratio => {
+                                    let fit = (iw / nw).min(ih / nh);
+                                    (nw * fit, nh * fit)
+                                }
+                                _ => (iw, ih),
+                            };
+                            let (dx, dy) = ((iw - dw) / 2.0, (ih - dh) / 2.0);
+                            scene.items.push(Item::Image { path, x: x as f32 + dx, y: y as f32 + dy, w: dw, h: dh, alpha, tint });
                         }
                     }
                 }
@@ -1127,8 +1245,16 @@ impl Skin {
                         let stroke = self.opt(m, "LineColor").and_then(|c| parse_color(&c)).unwrap_or([0.0, 0.0, 0.0, 1.0]);
                         let stroke_width = self.num(m, "LineWidth", 1.0) as f32;
                         scene.items.push(Item::Line { x1: cx + a.cos() * start, y1: cy + a.sin() * start, x2: cx + a.cos() * len, y2: cy + a.sin() * len, stroke, stroke_width });
-                        max_r = max_r.max(x as f32 + rw);
-                        max_b = max_b.max(y as f32 + rh);
+                        // Room for the whole turn, so the window keeps its size while the hand moves.
+                        let reach = len.abs().max(start.abs()) + stroke_width / 2.0;
+                        if x >= 0 && len.abs() > rw / 2.0 {
+                            min_l = min_l.min(cx - reach);
+                        }
+                        if y >= 0 && len.abs() > rh / 2.0 {
+                            min_t = min_t.min(cy - reach);
+                        }
+                        max_r = max_r.max(x as f32 + rw).max(cx + reach);
+                        max_b = max_b.max(y as f32 + rh).max(cy + reach);
                     }
                 }
                 "line" | "histogram" => {
@@ -1187,8 +1313,7 @@ impl Skin {
             if !hidden && w > 0 && h > 0 {
                 let actions: Vec<_> = MOUSE_ACTIONS.iter().filter_map(|k| Some((*k, self.opt(m, k)?)).filter(|(_, v)| !v.trim().is_empty())).collect();
                 if !actions.is_empty() {
-                    let left = if kind == "string" { x as f32 - match self.opt(m, "StringAlign").unwrap_or_default().to_ascii_lowercase() { a if a.starts_with("center") => w as f32 / 2.0, a if a.starts_with("right") => w as f32, _ => 0.0 } } else { x as f32 };
-                    scene.hits.push(Hit { x: left, y: y as f32, w: w as f32, h: h as f32, actions });
+                    scene.hits.push(Hit { x: corner.0, y: corner.1, w: w as f32, h: h as f32, actions });
                 }
             }
             // String meters anchor relative positioning on their X (the align point).
@@ -1199,9 +1324,60 @@ impl Skin {
         }
 
         *self.geo.borrow_mut() = geo;
-        scene.width = max_r.ceil().max(1.0) as u32;
-        scene.height = max_b.ceil().max(1.0) as u32;
+        let set_size = |key: &str| self.window.as_ref().map(|s| self.num(s, key, 0.0)).filter(|v| *v >= 1.0).map(|v| v as u32);
+        let (set_w, set_h) = (set_size("SkinWidth"), set_size("SkinHeight"));
+        scene.fixed = (set_w.is_some(), set_h.is_some());
+        scene.width = set_w.unwrap_or(1);
+        scene.height = set_h.unwrap_or(1);
+        scene.grow_to([min_l, min_t, max_r, max_b]);
         scene
+    }
+
+    /// The picture an Image meter shows: a full path, or None when it has no ImageName.
+    fn image_path(&self, m: &Section, now: &SYSTEMTIME) -> Option<String> {
+        let name = self.opt(m, "ImageName").map(|n| self.expand_sections(&n, now)).filter(|n| !n.trim().is_empty())?;
+        let mut path = PathBuf::from(name.trim());
+        if path.is_relative() {
+            let base = self.opt(m, "ImagePath").map(PathBuf::from).or_else(|| self.file.parent().map(|d| d.to_path_buf())).unwrap_or_default();
+            path = base.join(path);
+        }
+        // Skins may leave the extension off: it is .png then.
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        Some(path.display().to_string())
+    }
+
+    /// Applies ClipString. 1 cuts the text to W, wrapping when H has room for more lines; 2 wraps
+    /// it to W or ClipStringW, as far down as H or ClipStringH allows.
+    fn clip_string(&self, m: &Section, text: String, style: &TextStyle, measure: &mut dyn FnMut(&str, &TextStyle) -> (f32, f32)) -> String {
+        let mode = self.num(m, "ClipString", 0.0) as i32;
+        if text.is_empty() || !(1..=2).contains(&mode) {
+            return text;
+        }
+        let side = |key: &str| {
+            let set = self.num(m, key, 0.0);
+            let v = if set <= 0.0 && mode == 2 { self.num(m, &format!("ClipString{key}"), 0.0) } else { set };
+            (v > 0.0).then_some(v as f32)
+        };
+        let Some(max_w) = side("W") else { return text };
+        let line_h = measure("X", style).1.max(1.0);
+        // Without a height every line of the text's own stays, but mode 1 adds none.
+        let (wrap_to, max_lines) = match side("H") {
+            Some(h) => {
+                let n = ((h / line_h) as usize).max(1);
+                (n, n)
+            }
+            None if mode == 2 => (usize::MAX, usize::MAX),
+            None => (1, usize::MAX),
+        };
+        let input = ClipInput { text, style: style.clone(), max_w, wrap_to, max_lines };
+        if let Some((_, done)) = self.clipped.borrow().get(&m.name).filter(|(i, _)| *i == input) {
+            return done.clone();
+        }
+        let done = clip_text(&input.text, max_w, wrap_to, max_lines, &mut |t| measure(t, style).0);
+        self.clipped.borrow_mut().insert(m.name.clone(), (input, done.clone()));
+        done
     }
 
     fn position(&self, m: &Section, key: &str, prev: i32, prev_size: i32) -> i32 {
@@ -1379,6 +1555,90 @@ impl Skin {
         });
         Some(out)
     }
+}
+
+/// How a String meter sits on its X/Y: `StringAlign=RightCenter` is (Right, Center). A plain
+/// `Center` only centres horizontally.
+fn string_align(v: &str) -> (Align, Align) {
+    let v = v.trim().to_ascii_lowercase();
+    let (across, rest) = if let Some(r) = v.strip_prefix("center") {
+        (Align::Center, r)
+    } else if let Some(r) = v.strip_prefix("right") {
+        (Align::Right, r)
+    } else {
+        (Align::Left, v.strip_prefix("left").unwrap_or(&v))
+    };
+    let down = match rest {
+        "center" => Align::Center,
+        "bottom" => Align::Right,
+        _ => Align::Left,
+    };
+    (across, down)
+}
+
+/// Where something `size` long starts when it is aligned on `at` (Left also means top, Right bottom).
+fn aligned(at: f32, size: f32, align: Align) -> f32 {
+    match align {
+        Align::Left => at,
+        Align::Center => at - size / 2.0,
+        Align::Right => at - size,
+    }
+}
+
+/// Everything a ClipString result depends on.
+#[derive(Debug, PartialEq)]
+struct ClipInput {
+    text: String,
+    style: TextStyle,
+    max_w: f32,
+    wrap_to: usize,
+    max_lines: usize,
+}
+
+/// Cuts `text` to `max_w` pixels: words wrap while there are fewer than `wrap_to` lines, at most
+/// `max_lines` stay, and what is left over ends in an ellipsis (ClipString).
+fn clip_text(text: &str, max_w: f32, wrap_to: usize, max_lines: usize, width: &mut dyn FnMut(&str) -> f32) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for word in para.split_inclusive(' ') {
+            let next = format!("{line}{word}");
+            if lines.len() + 1 < wrap_to && !line.is_empty() && width(next.trim_end()) > max_w {
+                lines.push(std::mem::take(&mut line).trim_end().to_string());
+                line = word.to_string();
+            } else {
+                line = next;
+            }
+        }
+        lines.push(line);
+    }
+    let cut = lines.len() > max_lines;
+    if cut {
+        lines.truncate(max_lines);
+    }
+    let last = lines.len() - 1;
+    for (i, line) in lines.iter_mut().enumerate() {
+        if width(line.trim_end()) > max_w || (cut && i == last) {
+            *line = ellipsize(line, max_w, width);
+        }
+    }
+    lines.join("\n")
+}
+
+/// The longest start of `line` that fits `max_w` together with an ellipsis.
+fn ellipsize(line: &str, max_w: f32, width: &mut dyn FnMut(&str) -> f32) -> String {
+    let ends: Vec<usize> = line.char_indices().map(|(i, _)| i).chain([line.len()]).collect();
+    let shown = |n: usize| format!("{}\u{2026}", line[..ends[n]].trim_end());
+    let (mut fits, mut over) = (0, ends.len());
+    while over - fits > 1 {
+        let mid = (fits + over) / 2;
+        if width(&shown(mid)) <= max_w {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    shown(fits)
 }
 
 /// Right and bottom edge of a shape item, stroke included.
@@ -1886,6 +2146,120 @@ Text=#N#
         let _ = std::fs::remove_dir_all(&dir);
         let texts: Vec<String> = scene.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None }).collect();
         assert_eq!(texts, vec!["bbb"]);
+    }
+
+    /// Lays out one skin file; every character is 10 wide and every line 20 high.
+    fn lay_out(name: &str, ini: &str) -> Scene {
+        let dir = std::env::temp_dir().join(format!("lumen_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("S")).unwrap();
+        std::fs::write(dir.join("S").join("s.ini"), ini).unwrap();
+        let skin = Skin::load(&dir, "S\\s.ini", &Overrides::default()).unwrap();
+        let scene = skin.layout(&SYSTEMTIME::default(), &mut |t, _| {
+            let widest = t.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+            (widest as f32 * 10.0, t.lines().count() as f32 * 20.0)
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        scene
+    }
+
+    fn text_at(scene: &Scene, i: usize) -> (&str, f32, f32) {
+        match &scene.items[i] {
+            Item::Text { text, x, y, .. } => (text, *x, *y),
+            other => panic!("not text: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_centred_on_the_left_edge_is_not_cut_off() {
+        let scene = lay_out("origin", "[T]\nMeter=String\nText=12345\nX=10\nY=0\nStringAlign=Center\nLeftMouseUpAction=[a]\n[B]\nMeter=Shape\nX=0\nShape=Rectangle 0,0,60,5 | StrokeWidth 0\n");
+        assert_eq!(scene.origin, (-15.0, 0.0));
+        assert_eq!(text_at(&scene, 0), ("12345", 0.0, 0.0));
+        assert!(matches!(scene.items[1], Item::Rect { x, .. } if x == 15.0));
+        assert_eq!((scene.hits[0].x, scene.width), (0.0, 75));
+    }
+
+    #[test]
+    fn text_a_skin_parks_left_of_its_window_stays_cut() {
+        let scene = lay_out("ticker", "[T]\nMeter=String\nText=12345\nX=-20\n");
+        assert_eq!((scene.origin, scene.width), ((0.0, 0.0), 30));
+    }
+
+    #[test]
+    fn string_align_also_works_vertically_and_places_the_solid_box() {
+        let scene = lay_out("valign", "[T]\nMeter=String\nText=12\nX=100\nY=100\nW=40\nH=60\nStringAlign=RightCenter\nSolidColor=0,0,0\n[U]\nMeter=String\nText=12\nX=100\nY=100\nStringAlign=CenterBottom\n");
+        assert!(matches!(scene.items[0], Item::Rect { x, y, w, h, .. } if (x, y, w, h) == (60.0, 70.0, 40.0, 60.0)));
+        assert_eq!(text_at(&scene, 1), ("12", 80.0, 90.0));
+        assert_eq!(text_at(&scene, 2), ("12", 90.0, 80.0));
+        assert_eq!((scene.width, scene.height), (110, 130));
+    }
+
+    #[test]
+    fn clip_string_wraps_then_ends_in_an_ellipsis() {
+        let one = lay_out("clip1", "[T]\nMeter=String\nText=hello big world\nW=80\nClipString=1\n");
+        assert_eq!(text_at(&one, 0).0, "hello b\u{2026}");
+        let two = lay_out("clip2", "[T]\nMeter=String\nText=hello big world again\nW=90\nH=40\nClipString=1\n");
+        assert_eq!(text_at(&two, 0).0, "hello big\nworld ag\u{2026}");
+        let auto = lay_out("clip3", "[T]\nMeter=String\nText=hello big world\nClipStringW=90\nClipString=2\n");
+        assert_eq!(text_at(&auto, 0).0, "hello big\nworld");
+        let none = lay_out("clip0", "[T]\nMeter=String\nText=hello big world\nW=80\n");
+        assert_eq!(text_at(&none, 0).0, "hello big world");
+    }
+
+    #[test]
+    fn clip_string_drops_extra_lines_only_when_a_height_is_set() {
+        let mut width = |t: &str| t.chars().count() as f32;
+        assert_eq!(clip_text("a\nb\nc", 10.0, 1, usize::MAX, &mut width), "a\nb\nc");
+        assert_eq!(clip_text("a\nb\nc", 10.0, 1, 1, &mut width), "a\u{2026}");
+    }
+
+    #[test]
+    fn wrapped_lines_are_aligned_one_by_one() {
+        let scene = lay_out("clipalign", "[T]\nMeter=String\nText=hello big up\nX=100\nClipStringW=90\nClipString=2\nStringAlign=Right\n");
+        let (first, second) = (text_at(&scene, 0), text_at(&scene, 1));
+        assert_eq!((first.0, second.0), ("hello big", "up"));
+        assert_eq!(first.1 + 90.0, 100.0);
+        assert_eq!(second.1 + 20.0, 100.0);
+        assert!(second.2 > first.2);
+    }
+
+    #[test]
+    fn skin_width_and_height_fix_the_window_size() {
+        let mut scene = lay_out("fixed", "[Rainmeter]\nSkinWidth=(20*2)\n[T]\nMeter=String\nText=1234567\nStringAlign=Center\n");
+        scene.grow_to_ink(&mut |_, _| Some([-5.0, 0.0, 200.0, 30.0]));
+        assert_eq!((scene.origin, scene.width, scene.height), ((0.0, 0.0), 40, 30));
+    }
+
+    #[test]
+    fn glyphs_outside_their_box_make_the_window_bigger() {
+        let mut scene = lay_out("ink", "[T]\nMeter=String\nText=12\n");
+        scene.grow_to_ink(&mut |_, _| Some([-2.5, 1.0, 24.2, 19.0]));
+        assert_eq!((scene.origin, scene.width, scene.height), ((-3.0, 0.0), 28, 20));
+        assert_eq!(text_at(&scene, 0), ("12", 3.0, 0.0));
+    }
+
+    #[test]
+    fn long_clock_hands_make_room_for_the_whole_circle() {
+        let scene = lay_out("hand", "[H]\nMeter=Roundline\nX=20\nY=20\nW=20\nH=20\nLineLength=40\nLineWidth=2\n");
+        assert_eq!((scene.origin, scene.width, scene.height), ((-11.0, -11.0), 82, 82));
+    }
+
+    #[test]
+    fn images_without_a_size_use_the_pictures_own() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        // A 4x2 24-bit bitmap.
+        let mut bmp = b"BM".to_vec();
+        for v in [78u32, 0, 54, 40, 4, 2, 1 | 24 << 16, 0, 24, 0, 0, 0, 0] {
+            bmp.extend(v.to_le_bytes());
+        }
+        bmp.resize(78, 0x80);
+        let pic = std::env::temp_dir().join(format!("lumen_pic_{}.bmp", std::process::id()));
+        std::fs::write(&pic, bmp).unwrap();
+        let p = pic.display();
+        let scene = lay_out("image", &format!("[A]\nMeter=Image\nImageName={p}\n[B]\nMeter=Image\nImageName={p}\nX=0R\nH=10\n[C]\nMeter=Image\nImageName={p}\nX=0R\nW=40\nH=40\nPreserveAspectRatio=1\n"));
+        let _ = std::fs::remove_file(&pic);
+        let boxes: Vec<_> = scene.items.iter().map(|i| match i { Item::Image { x, y, w, h, .. } => (*x, *y, *w, *h), _ => panic!() }).collect();
+        assert_eq!(boxes, [(0.0, 0.0, 4.0, 2.0), (4.0, 0.0, 20.0, 10.0), (24.0, 10.0, 40.0, 20.0)]);
+        assert_eq!((scene.width, scene.height), (64, 40));
     }
 
     #[test]

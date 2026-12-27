@@ -44,6 +44,9 @@ pub struct Clock {
     hit_scale: f32,
     /// Index into `hits` of the region the pointer is over.
     over: Option<usize>,
+    /// Window corner minus skin corner, in screen pixels: content left of or above the skin's
+    /// own 0,0 makes the window start earlier without moving the skin.
+    offset: POINT,
 }
 
 impl Clock {
@@ -74,6 +77,7 @@ impl Clock {
             hits: Vec::new(),
             hit_scale: 1.0,
             over: None,
+            offset: POINT::default(),
         };
         clock.reload();
         Ok(clock)
@@ -112,6 +116,7 @@ impl Clock {
         let now = unsafe { GetLocalTime() };
         let fonts = &mut self.fonts;
         let mut scene = skin.layout(&now, &mut |text, style| fonts.measure(text, style));
+        scene.grow_to_ink(&mut |text, style| fonts.ink(text, style));
         if self.moving {
             // A visible frame while dragging, so the clock is easy to grab.
             let (w, h) = (scene.width as f32, scene.height as f32);
@@ -150,26 +155,44 @@ impl Clock {
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
         }
         self.set_flag(FLAG_MOVING, on);
+        self.place();
         self.last_key.clear();
     }
 
-    /// Show Desktop (Win+D) or a click on the wallpaper brings the desktop to the front,
-    /// which would cover a bottom-most window. Like Rainmeter's "On desktop" skins, the
-    /// clock rises above everything while the desktop is in front (without taking focus)
-    /// and drops back behind windows as soon as one is used.
+    /// Show Desktop (Win+D) brings the desktop itself to the front, which would cover a
+    /// bottom-most window. While the desktop has focus the clock sits directly above it, and
+    /// drops back to the bottom as soon as a window is used. It never rises above a window
+    /// that is still in front of the desktop (a plain click on the wallpaper).
     pub fn set_desktop_in_front(&mut self, on: bool) {
-        if self.flag(FLAG_RAISED) == on || !self.shown {
+        if !on && !self.flag(FLAG_RAISED) {
             return;
         }
         self.set_flag(FLAG_RAISED, on);
-        unsafe {
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            if on {
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-            } else {
-                let _ = SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-                let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
-            }
+        if !self.moving {
+            self.place();
+        }
+    }
+
+    pub fn desktop_in_front(&self) -> bool {
+        self.flag(FLAG_RAISED)
+    }
+
+    /// Puts the window where its state says it belongs in the z-order.
+    pub fn place(&self) {
+        let z = |after: HWND| unsafe {
+            let _ = SetWindowPos(self.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        };
+        if self.moving {
+            z(HWND_TOPMOST);
+            return;
+        }
+        if is_topmost(self.hwnd) {
+            z(HWND_NOTOPMOST);
+        }
+        if !self.flag(FLAG_RAISED) {
+            z(HWND_BOTTOM);
+        } else if let Some(after) = slot_above_desktop(self.hwnd) {
+            z(after);
         }
     }
 
@@ -214,7 +237,8 @@ impl Clock {
             let _ = GetWindowRect(self.hwnd, &mut r);
         }
         let scale = display_scale();
-        self.pos = POINT { x: (r.left as f32 / scale).round() as i32, y: (r.top as f32 / scale).round() as i32 };
+        let (x, y) = (r.left - self.offset.x, r.top - self.offset.y);
+        self.pos = POINT { x: (x as f32 / scale).round() as i32, y: (y as f32 / scale).round() as i32 };
         (self.pos.x, self.pos.y)
     }
 
@@ -345,7 +369,8 @@ impl Clock {
     /// would land on no monitor (e.g. one was unplugged) is moved onto the primary one.
     fn keep_on_screen(&mut self, scene: &Scene, scale: f32, display: f32) -> POINT {
         let (w, h) = physical_size(scene, scale);
-        let screen = POINT { x: (self.pos.x as f32 * display).round() as i32, y: (self.pos.y as f32 * display).round() as i32 };
+        self.offset = POINT { x: (scene.origin.0 * scale).round() as i32, y: (scene.origin.1 * scale).round() as i32 };
+        let screen = POINT { x: (self.pos.x as f32 * display).round() as i32 + self.offset.x, y: (self.pos.y as f32 * display).round() as i32 + self.offset.y };
         unsafe {
             let center = POINT { x: screen.x + w as i32 / 2, y: screen.y + h as i32 / 2 };
             if !MonitorFromPoint(center, MONITOR_DEFAULTTONULL).is_invalid() {
@@ -360,7 +385,7 @@ impl Clock {
             let x = screen.x.clamp(wa.left, (wa.right - w as i32).max(wa.left));
             let y = screen.y.clamp(wa.top, (wa.bottom - h as i32).max(wa.top));
             crate::warn!("clock was off-screen, moved to {x},{y}");
-            self.pos = POINT { x: (x as f32 / display) as i32, y: (y as f32 / display) as i32 };
+            self.pos = POINT { x: ((x - self.offset.x) as f32 / display) as i32, y: ((y - self.offset.y) as f32 / display) as i32 };
             POINT { x, y }
         }
     }
@@ -370,10 +395,13 @@ impl Clock {
             if !self.shown {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 self.shown = true;
+                self.place();
+                return;
             }
-            if !self.flag(FLAG_RAISED) {
-                let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            }
+        }
+        // Re-raising on every redraw while moving would cover the Done bar.
+        if !self.moving {
+            self.place();
         }
     }
 
@@ -398,6 +426,40 @@ impl Drop for Clock {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+fn is_topmost(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+fn has_class(hwnd: HWND, names: &[&str]) -> bool {
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    names.contains(&String::from_utf16_lossy(&buf[..n]).as_str())
+}
+
+/// What `hwnd` must be inserted after to sit directly above the desktop, wherever the desktop
+/// is in the z-order. `None` if it is there already (other skins may sit in between).
+fn slot_above_desktop(hwnd: HWND) -> Option<HWND> {
+    unsafe {
+        let mut cur = GetTopWindow(None).ok();
+        while let Some(w) = cur {
+            if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() && has_class(w, &["Progman", "WorkerW"]) {
+                break;
+            }
+            cur = GetWindow(w, GW_HWNDNEXT).ok();
+        }
+        let above = GetWindow(cur?, GW_HWNDPREV).ok();
+        let mut skin = above;
+        while let Some(w) = skin.filter(|w| has_class(*w, &["LumenClock"])) {
+            if w == hwnd {
+                return None;
+            }
+            skin = GetWindow(w, GW_HWNDPREV).ok();
+        }
+        // Following a topmost window would make this one topmost as well.
+        Some(above.filter(|w| !is_topmost(*w)).unwrap_or(HWND_TOP))
     }
 }
 
@@ -441,16 +503,12 @@ fn rainmeter_alpha(install: &Install, config: &str) -> u8 {
 
 fn scene_key(scene: &Scene) -> String {
     use crate::rainmeter::skin::Item;
-    let mut key = format!("{}x{}", scene.width, scene.height);
+    let mut key = format!("{}x{}@{:?}", scene.width, scene.height, scene.origin);
     for item in &scene.items {
         match item {
-            Item::Text { text, .. } => {
-                key.push('|');
-                key.push_str(text);
-            }
-            Item::Image { path, .. } => {
-                key.push('|');
-                key.push_str(path);
+            Item::Text { text, x, y, .. } => key.push_str(&format!("|{text}@{x},{y}")),
+            Item::Image { path, x, y, w, h, alpha, .. } => {
+                key.push_str(&format!("|{path}@{x},{y},{w},{h},{alpha},{:?}", crate::gfx::picture_time(path)));
             }
             // Bars grow and shrink without any text changing.
             Item::Rect { x, y, w, h, .. } => key.push_str(&format!("|r{x},{y},{w},{h}")),
@@ -576,8 +634,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let flags = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     match msg {
         // Pinned to the bottom of the z-order like a desktop widget, unless the desktop is
-        // in front (see set_desktop_in_front).
-        WM_WINDOWPOSCHANGING if flags & FLAG_RAISED == 0 => {
+        // in front or the skin is being moved (see place).
+        WM_WINDOWPOSCHANGING if flags & (FLAG_RAISED | FLAG_MOVING) == 0 => {
             let wpos = lp.0 as *mut WINDOWPOS;
             if !wpos.is_null() {
                 (*wpos).hwndInsertAfter = HWND_BOTTOM;

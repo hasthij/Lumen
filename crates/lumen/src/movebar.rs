@@ -35,6 +35,13 @@ impl MoveBar {
         }
         Ok(Self { hwnd, _surface: surface })
     }
+
+    /// Back above the grid and the skins being moved, so Done stays clickable.
+    pub fn raise(&self) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
 }
 
 impl Drop for MoveBar {

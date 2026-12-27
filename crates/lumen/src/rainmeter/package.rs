@@ -25,7 +25,11 @@ fn extract<R: Read + Seek>(reader: R, skins_root: &Path) -> Result<Installed, St
     let mut zip = zip::ZipArchive::new(reader).map_err(|e| format!("not a skin package: {e}"))?;
     let mut out = Installed::default();
 
-    if let Ok(mut f) = zip.by_name("RMSKIN.ini") {
+    // Files whose variables the user may have edited; a newer version must not reset them.
+    let mut variable_files: Vec<String> = Vec::new();
+    let manifest = zip.file_names().find(|n| n.eq_ignore_ascii_case("RMSKIN.ini")).map(str::to_string);
+    if let Some(name) = manifest {
+        let mut f = zip.by_name(&name).map_err(|e| e.to_string())?;
         // The manifest is UTF-16 in most packages.
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -33,6 +37,8 @@ fn extract<R: Read + Seek>(reader: R, skins_root: &Path) -> Result<Installed, St
         if let Some(s) = ini.section("rmskin") {
             out.name = s.get("Name").unwrap_or_default().trim().to_string();
             out.load = s.get("Load").map(|l| l.trim().replace('/', "\\")).filter(|l| !l.is_empty());
+            let listed = s.get("VariableFiles").unwrap_or_default();
+            variable_files = listed.split('|').map(|f| f.trim().replace('/', "\\").to_lowercase()).filter(|f| !f.is_empty()).collect();
         }
     }
 
@@ -51,12 +57,22 @@ fn extract<R: Read + Seek>(reader: R, skins_root: &Path) -> Result<Installed, St
                 if rest.as_os_str().is_empty() || !plain {
                     continue;
                 }
+                let keep_values = variable_files.contains(&rest.display().to_string().to_lowercase());
                 let dest = skins_root.join(rest);
                 if let Some(dir) = dest.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
                 }
-                let mut f = std::fs::File::create(&dest).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-                std::io::copy(&mut entry, &mut f).map_err(|e| e.to_string())?;
+                let write_error = |e: std::io::Error| format!("cannot write {}: {e}", dest.display());
+                if keep_values && dest.is_file() {
+                    let mut new = Vec::new();
+                    entry.read_to_end(&mut new).map_err(|e| e.to_string())?;
+                    let old = std::fs::read(&dest).map_err(|e| format!("cannot read {}: {e}", dest.display()))?;
+                    let merged = utf16_file(&keep_variables(&decode(&new), &Ini::parse(&decode(&old))));
+                    std::fs::write(&dest, merged).map_err(write_error)?;
+                } else {
+                    let mut file = std::fs::File::create(&dest).map_err(write_error)?;
+                    std::io::copy(&mut entry, &mut file).map_err(write_error)?;
+                }
                 out.files += 1;
             }
             _ => {}
@@ -69,6 +85,29 @@ fn extract<R: Read + Seek>(reader: R, skins_root: &Path) -> Result<Installed, St
         out.name = "skin".into();
     }
     Ok(out)
+}
+
+/// `new` with the values that `old` has for the same `[Variables]`.
+fn keep_variables(new: &str, old: &Ini) -> String {
+    let Some(old) = old.section("Variables") else { return new.to_string() };
+    let mut inside = false;
+    let lines = new.lines().map(|line| {
+        let trimmed = line.trim();
+        // The same reading of a header as Ini::parse: spaces inside and text after it are fine.
+        if let Some((name, _)) = trimmed.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            inside = name.trim().eq_ignore_ascii_case("Variables");
+        }
+        let key = trimmed.split_once('=').map(|(k, _)| k.trim()).filter(|k| inside && !k.starts_with(';') && !k.starts_with('@'));
+        match key.and_then(|k| old.get(k).map(|v| (k, v))) {
+            Some((k, v)) => format!("{k}={v}\r\n"),
+            None => format!("{line}\r\n"),
+        }
+    });
+    lines.collect()
+}
+
+fn utf16_file(text: &str) -> Vec<u8> {
+    std::iter::once(0xFEFF).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
 }
 
 #[cfg(test)]
@@ -112,6 +151,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ok, "files missing"); assert!(!escaped, "escaped");
         assert_eq!(got, Installed { name: "Demo".into(), load: Some("Demo\\Main.ini".into()), files: 2, has_plugins: true });
+    }
+
+    #[test]
+    fn importing_again_keeps_the_users_variables() {
+        let manifest: &[u8] = b"[rmskin]\nName=Demo\nVariableFiles=Demo\\Vars.inc\n";
+        let first = package(&[("rmskin.INI", manifest), ("Skins/Demo/Vars.inc", b"[Variables]\nColor=1\nOld=1\n"), ("Skins/Demo/Main.ini", b"[Variables]\nA=1\n")]);
+        let second = package(&[("rmskin.INI", manifest), ("Skins/Demo/Vars.inc", b"[Variables]\nColor=2\nNew=2\n[Other]\nColor=3\n"), ("Skins/Demo/Main.ini", b"[Variables]\nA=2\n")]);
+        let dir = std::env::temp_dir().join(format!("lumen_pkg_vars_test_{}", std::process::id()));
+        extract(std::io::Cursor::new(first), &dir).unwrap();
+        std::fs::write(dir.join("Demo").join("Vars.inc"), "[Variables]\nColor=mine\nOld=1\n").unwrap();
+        let got = extract(std::io::Cursor::new(second), &dir).unwrap();
+        let vars = Ini::load(&dir.join("Demo").join("Vars.inc")).unwrap();
+        let main = Ini::load(&dir.join("Demo").join("Main.ini")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.name, "Demo");
+        let v = vars.section("Variables").unwrap();
+        assert_eq!((v.get("Color"), v.get("New"), v.get("Old")), (Some("mine"), Some("2"), None));
+        assert_eq!(vars.section("Other").unwrap().get("Color"), Some("3"));
+        assert_eq!(main.section("Variables").unwrap().get("A"), Some("2"));
+    }
+
+    #[test]
+    fn merging_keeps_ansi_text_and_accepts_loose_headers() {
+        // "é" is 0xE9 in the Western code page and not valid UTF-8 on its own.
+        let old = Ini::parse(&decode(b"[Variables]\r\nCity=Orl\xE9ans\r\n"));
+        let merged = decode(&utf16_file(&keep_variables("[ Variables ] ; mine\nCity=Paris\n", &old)));
+        assert!(!merged.contains('\u{FFFD}'), "lost a character: {merged}");
+        assert!(merged.contains("City=Orl") && merged.contains("ans\r\n"), "{merged}");
     }
 
     #[test]
