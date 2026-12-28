@@ -155,6 +155,8 @@ pub struct IslandConfig {
     pub outline: bool,
     /// Days of clipboard history kept, 1-30.
     pub history_days: u32,
+    /// Clipboard cards visible at once, 2-8. The side docks show pairs, so an odd count rounds up there.
+    pub clip_cards: u32,
     /// Clicking a clipboard row also pastes it (Ctrl+V) into the focused app.
     pub paste_on_click: bool,
     /// Briefly show the peek pill when something is copied.
@@ -167,6 +169,12 @@ pub struct IslandConfig {
     pub clip_images: bool,
     /// Volume and brightness sliders on the Media tab.
     pub media_controls: bool,
+    /// Microphone volume and mute: Sound tab column, muted sign on the closed island, shortcuts.
+    pub mic_controls: bool,
+    /// Global shortcuts like "Ctrl+Alt+M"; empty = none.
+    pub mic_mute_hotkey: String,
+    pub mic_up_hotkey: String,
+    pub mic_down_hotkey: String,
     /// Quick-launch tab (pinned apps and folders).
     pub tab_launch: bool,
     /// System glance tab (CPU, memory, battery).
@@ -214,12 +222,17 @@ impl Default for IslandConfig {
             opacity: 0.92,
             outline: true,
             history_days: 7,
+            clip_cards: 5,
             paste_on_click: true,
             copy_nudge: true,
             nudge_ms: 700,
             clip_tools: true,
             clip_images: false,
             media_controls: true,
+            mic_controls: true,
+            mic_mute_hotkey: "Ctrl+Alt+M".into(),
+            mic_up_hotkey: String::new(),
+            mic_down_hotkey: String::new(),
             tab_launch: false,
             tab_system: false,
             tab_shelf: false,
@@ -303,6 +316,7 @@ impl IslandConfig {
         self.radius = self.radius.clamp(12.0, 40.0);
         self.font_size = self.font_size.clamp(11.0, 16.0);
         self.history_days = self.history_days.clamp(1, 30);
+        self.clip_cards = self.clip_cards.clamp(2, 8);
         self.nudge_ms = self.nudge_ms.clamp(300, 3000);
         if self.bg.len() != 7 || !self.bg.starts_with('#') || u32::from_str_radix(&self.bg[1..], 16).is_err() {
             self.bg = "#000000".into();
@@ -633,6 +647,17 @@ impl Config {
 #[cfg(test)]
 mod persist_tests {
     use super::*;
+
+    #[test]
+    fn clip_card_count_defaults_to_five_and_stays_in_range() {
+        let old: IslandConfig = toml::from_str("history_days = 3\n").unwrap();
+        assert_eq!(old.clip_cards, 5);
+        for (n, want) in [(0, 2), (3, 3), (99, 8)] {
+            let mut c = IslandConfig { clip_cards: n, ..IslandConfig::default() };
+            c.clamp();
+            assert_eq!(c.clip_cards, want);
+        }
+    }
 
     #[test]
     fn skins_and_last_skin_survive_a_round_trip() {

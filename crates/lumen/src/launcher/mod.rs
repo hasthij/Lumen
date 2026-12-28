@@ -34,10 +34,10 @@ use crate::theme::Theme;
 use apps::Index;
 use editor::Editor;
 use history::History;
-use item::{Action, Item, Kind};
+use item::{Action, Item, Kind, MAX_SECONDARY};
 use plugins::files::{Job, Worker};
 use plugins::windows::OpenWindow;
-use ui::{Renderer, View};
+use ui::{Hit, Renderer, View};
 
 pub const WM_INDEX_CHANGED: u32 = WM_APP + 20;
 pub const WM_SEARCH_RESULTS: u32 = WM_APP + 21;
@@ -63,10 +63,10 @@ pub struct Launcher {
     gen: u64,
     selected: usize,
     first: usize,
-    hover: Option<usize>,
+    hover: Option<Hit>,
     button_focus: Option<usize>,
-    /// (row, button) under the mouse button right now, or flashing before its action runs.
-    pressed: Option<(usize, usize)>,
+    /// Under the mouse button right now, or flashing before its action runs.
+    pressed: Option<Hit>,
     pending_action: Option<Action>,
     confirm_key: Option<String>,
     windows: Vec<OpenWindow>,
@@ -235,8 +235,16 @@ impl Launcher {
     }
 
     fn pixel_size(&self) -> (u32, u32) {
-        let rows = if self.rows() > 0 || self.message().is_some() { self.rows().max(1) } else { 0 };
-        ((ui::WIDTH * self.scale).round() as u32, (ui::height(rows) * self.scale).round() as u32)
+        ((ui::WIDTH * self.scale).round() as u32, (self.layout().height * self.scale).round() as u32)
+    }
+
+    fn layout(&self) -> ui::Layout {
+        ui::Layout::new(&self.items, self.first, self.rows(), self.selected, self.message().is_some())
+    }
+
+    /// What can be done with the selected item, as listed in the preview pane.
+    fn pane_action(&self, i: usize) -> Option<Action> {
+        self.items.get(self.selected)?.actions().nth(i).cloned()
     }
 
     fn resize(&self) {
@@ -427,7 +435,7 @@ impl Launcher {
             VK_PRIOR => self.move_selection(-(self.cfg.max_results as i32)),
             VK_NEXT => self.move_selection(self.cfg.max_results as i32),
             VK_TAB => {
-                let n = self.items.get(self.selected).map_or(0, |i| i.secondary.len().min(4));
+                let n = self.items.get(self.selected).map_or(0, |i| i.secondary.len().min(MAX_SECONDARY));
                 if n > 0 {
                     self.button_focus = match (self.button_focus, shift) {
                         (None, false) => Some(0),
@@ -547,14 +555,15 @@ impl Launcher {
             caret_on: self.caret_on,
             items: &self.items,
             first: self.first,
-            rows: self.rows(),
+            layout: self.layout(),
             selected: self.selected,
             hover: self.hover,
             button_focus: self.button_focus,
-            button_pressed: self.pressed.filter(|(r, _)| self.first + r == self.selected).map(|(_, b)| b),
+            pressed: self.pressed,
             confirming: self.confirm_key.is_some(),
             chip,
             message: message.as_deref(),
+            commands: self.cfg.plugin("shell").map(|p| p.keyword.as_str()).filter(|k| !k.is_empty()),
             backdrop: self.backdrop,
             theme: self.theme,
         };
@@ -603,8 +612,8 @@ impl Launcher {
             }
             WM_CLOSE => self.hide(),
             WM_MOUSEMOVE => {
-                let (_, y) = self.mouse_pos(lp);
-                let hover = ui::row_at(y, self.rows());
+                let (x, y) = self.mouse_pos(lp);
+                let hover = self.layout().hit(x, y);
                 if hover != self.hover {
                     self.hover = hover;
                     self.redraw();
@@ -620,39 +629,29 @@ impl Launcher {
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = self.mouse_pos(lp);
-                if let Some(row) = ui::row_at(y, self.rows()) {
-                    let i = self.first + row;
-                    if i == self.selected {
-                        let n = self.items[i].secondary.len().min(4);
-                        if let Some(b) = ui::button_at(x, y, row, n) {
-                            self.pressed = Some((row, b));
-                            self.redraw();
-                        }
-                    }
-                }
+                self.pressed = self.layout().hit(x, y);
+                self.redraw();
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.mouse_pos(lp);
-                let pressed = self.pressed;
-                if let Some(row) = ui::row_at(y, self.rows()) {
-                    let i = self.first + row;
-                    let was_selected = i == self.selected;
-                    self.select(i);
-                    let item = self.items[i].clone();
-                    let n = item.secondary.len().min(4);
-                    match ui::button_at(x, y, row, n).filter(|_| was_selected) {
-                        Some(b) if pressed == Some((row, b)) => {
-                            // Keep the pressed look for a beat so the click is visibly acknowledged.
-                            self.pending_action = Some(item.secondary[b].clone());
-                            self.redraw();
-                            unsafe {
-                                SetTimer(self.hwnd, TIMER_FLASH, 110, None);
-                            }
-                            return Some(LRESULT(0));
+                // A click counts only when it ends where it began.
+                match self.pressed.filter(|p| self.layout().hit(x, y) == Some(*p)) {
+                    // The first click shows a result in the preview, the next one runs it.
+                    Some(Hit::Row(row)) if self.first + row != self.selected => self.select(self.first + row),
+                    Some(Hit::Row(_)) => {
+                        if let Some(a) = self.pane_action(0) {
+                            self.run(a);
                         }
-                        Some(_) => {}
-                        None => self.run(item.primary.clone()),
                     }
+                    Some(Hit::Action(i)) => {
+                        // Keep the pressed look for a beat so the click is visibly acknowledged.
+                        self.pending_action = self.pane_action(i);
+                        unsafe {
+                            SetTimer(self.hwnd, TIMER_FLASH, 110, None);
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    None => {}
                 }
                 self.pressed = None;
                 self.redraw();
@@ -675,6 +674,7 @@ impl Launcher {
                 TIMER_FLASH => unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_FLASH);
                     self.pressed = None;
+                    self.redraw();
                     if let Some(a) = self.pending_action.take() {
                         self.run(a);
                     }
@@ -754,14 +754,15 @@ impl Launcher {
             caret_on: true,
             items: &self.items,
             first: self.first,
-            rows: self.rows(),
+            layout: self.layout(),
             selected: self.selected,
             hover: None,
             button_focus: None,
-            button_pressed: None,
+            pressed: None,
             confirming: false,
             chip,
             message: message.as_deref(),
+            commands: self.cfg.plugin("shell").map(|p| p.keyword.as_str()).filter(|k| !k.is_empty()),
             backdrop: false,
             theme: self.theme,
         };
@@ -863,8 +864,8 @@ unsafe fn create_window() -> Result<HWND> {
         WS_POPUP | WS_THICKFRAME,
         0,
         0,
-        680,
-        60,
+        ui::WIDTH as i32,
+        ui::SEARCH_H as i32,
         None,
         None,
         instance,

@@ -91,23 +91,52 @@ fn read_brightness(hwnd: HWND) {
     });
 }
 
-/// Mixer snapshot (apps, master) sampled off the UI thread (WM_MIX); busy flag skips overlapping polls.
+/// Mixer snapshot (apps, master, mic, devices) sampled off the UI thread (WM_MIX); busy flag skips overlapping polls.
 const WM_MIX: u32 = WM_APP + 6;
-static MIX: std::sync::Mutex<Option<(Vec<mixer::Chan>, Option<(f32, bool)>)>> = std::sync::Mutex::new(None);
+static MIX: std::sync::Mutex<Option<MixSnap>> = std::sync::Mutex::new(None);
+/// Bumped when Lumen changes the mic: a poll that started earlier must not bring the old mute state back.
+static MIC_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct MixSnap {
+    apps: Vec<mixer::Chan>,
+    master: Option<(f32, bool)>,
+    mic: Option<(f32, bool)>,
+    mic_gen: u32,
+    outs: Vec<mixer::Dev>,
+    ins: Vec<mixer::Dev>,
+}
 static MIX_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn sample_mix_async(hwnd: HWND, pins: Vec<String>) {
+/// False when a poll is still running, so nothing was started.
+fn sample_mix_async(hwnd: HWND, pins: Vec<String>, with_mic: bool) -> bool {
     if MIX_BUSY.swap(true, Ordering::AcqRel) {
-        return;
+        return false;
     }
     let h = hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let snap = (mixer::apps(&pins), mixer::master());
+        let mic_gen = MIC_GEN.load(Ordering::Acquire);
+        let mic = if with_mic { mixer::mic() } else { None };
+        let ins = if with_mic { mixer::inputs() } else { Vec::new() };
+        let snap = MixSnap { apps: mixer::apps(&pins), master: mixer::master(), mic, mic_gen, outs: mixer::outputs(), ins };
         *MIX.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
         MIX_BUSY.store(false, Ordering::Release);
         let _ = PostMessageW(HWND(h as *mut _), WM_MIX, WPARAM(0), LPARAM(0));
+    });
+    true
+}
+
+/// The default audio device was switched (or that failed): read the mixer again.
+const WM_DEV: u32 = WM_APP + 7;
+
+fn switch_device_async(hwnd: HWND, id: String) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        mixer::set_default(&id);
+        let _ = PostMessageW(HWND(h as *mut _), WM_DEV, WPARAM(0), LPARAM(0));
     });
 }
 
@@ -179,28 +208,122 @@ const MULTI_W: f32 = 560.0; // top dock, per player when more than one
 const MULTI_H: f32 = 172.0; // side docks, per player when more than one
 const MULTI_Y: f32 = 58.0;
 // Tuned list/button metrics (design units).
-const ROW_H: f32 = 42.0;
-const ROW_GAP: f32 = 6.0;
-const ROW_PITCH: f32 = ROW_H + ROW_GAP;
+// Clipboard cards: one row on the top edge, two columns on the side docks; the settings pick how many show.
+const CLIP_BOX: (f32, f32) = (1080.0, 270.0);
+const CLIP_GAP: f32 = 12.0;
+const CLIP_R: f32 = 15.0;
+const CLIP_FOOT: f32 = 30.0; // strip with kind and age under each preview
+const CLIP_BTN: f32 = 26.0;
+const CLIP_BOTTOM: f32 = 22.0; // room for the scroll bar under the cards
+/// Longest side of a cached image preview, without holding full screenshots. Grows with the card, up to `THUMB_MAX`.
+const THUMB_PX: f32 = 480.0;
+const THUMB_MAX: f32 = 1280.0;
+/// Cached icons and previews at `THUMB_PX`; bigger previews lower the count so the memory stays the same.
+const ICON_CACHE: f32 = 300.0;
+/// How fast the clipboard glides to where it was scrolled (critically damped, rad/s).
+const SCROLL_OMEGA: f32 = 18.0;
 const BTN: f32 = 40.0;
 const BTN_R: f32 = 7.0;
 
 const PAD: f32 = 26.0;
 /// Sound tab geometry: track top, column width/gap, mute button size, brightness pill width.
-const SND_Y: f32 = 64.0;
+const SND_Y: f32 = 88.0;
+/// Height the device row adds to the Sound tab on the top dock, so the faders keep their size.
+const DEV_ROW: f32 = 24.0;
+/// Device dropdowns: gap between the two, list row height, list padding, narrowest list.
+const DEV_GAP: f32 = 8.0;
+const DEV_H: f32 = 32.0;
+const DEV_PAD: f32 = 6.0;
+const DEV_LIST_W: f32 = 280.0;
 const COL_W: f32 = 56.0;
 const COL_GAP: f32 = 6.0;
 const MUTE_D: f32 = 28.0;
+/// Mute button inside its column; the colour button follows it.
+const MUTE_X: f32 = (COL_W - MUTE_D - TINT_W - 1.0) / 2.0;
+/// Brightness left in the colour dot of a muted slider.
+const TINT_MUTED: f32 = 0.42;
+/// Colour button next to the mute button.
+const TINT_W: f32 = 20.0;
+/// Colour picker: outer size, then the shade square, hue strip and reset button inside it (x, y, w, h).
+const TINT_BOX: (f32, f32) = (208.0, 168.0);
+const TINT_FIELD: (f32, f32, f32, f32) = (10.0, 10.0, 188.0, 98.0);
+const TINT_HUE: (f32, f32, f32, f32) = (10.0, 117.0, 188.0, 14.0);
+const TINT_RESET: (f32, f32, f32, f32) = (140.0, 139.0, 58.0, 21.0);
+/// Soft edge around an app icon on its slider: (distance, opacity of one stamp), outermost first.
+const ICON_GLOW: [(f32, f32); 4] = [(4.0, 0.03), (3.0, 0.05), (2.0, 0.08), (1.0, 0.13)];
+/// How far that edge moves from the slider's own colour towards its glyph colour.
+const GLOW_SHADE: f32 = 0.5;
+/// How solid a slider's fill is, and while it is muted.
+const FILL_A: f32 = 0.92;
+const FILL_MUTED_A: f32 = 0.35;
 const BRI_W: f32 = 64.0;
 const BRI_GAP: f32 = 10.0;
 const TAB_GAP: f32 = 4.0;
+/// Mixer id of the microphone column; clear of app ids (from 1) and brightness ids (the top 64).
+const MIC: usize = usize::MAX - 64;
+/// Icon font glyphs: microphone, and the same with a slash.
+const MIC_ON: &str = "\u{E720}";
+const MIC_OFF: &str = "\u{F781}";
+/// One press of a mic volume shortcut.
+const MIC_STEP: f32 = 0.05;
+/// How long a mic shortcut keeps the orb out, and how long the orb shows the mic (covers the retract).
+const MIC_NUDGE: Duration = Duration::from_millis(1400);
+const MIC_NOTE: Duration = Duration::from_millis(2200);
+
+/// Left x of mixer column n: master, mic (if shown), a divider, then apps.
+fn mix_col_x(n: usize, mic: bool) -> f32 {
+    let step = COL_W + COL_GAP;
+    match n {
+        0 => PAD,
+        MIC => PAD + step,
+        _ => PAD + if mic { step } else { 0.0 } + COL_W + 16.0 + (n - 1) as f32 * step,
+    }
+}
+
+/// Device dropdown (x, width) in a panel `bw` wide: the output, and the input next to it when `both` show.
+fn dev_pill(bw: f32, both: bool, input: bool) -> (f32, f32) {
+    let cw = bw - 2.0 * PAD;
+    if !both {
+        return (PAD, cw);
+    }
+    let w = (cw - DEV_GAP) / 2.0;
+    (if input { PAD + w + DEV_GAP } else { PAD }, w)
+}
+
+/// Open device list of `n` entries: (x, y, w, h, rows that fit). It hangs from its dropdown and stays in the panel.
+fn dev_list(bw: f32, bh: f32, both: bool, input: bool, n: usize) -> (f32, f32, f32, f32, usize) {
+    let (px, pw) = dev_pill(bw, both, input);
+    let w = pw.max(DEV_LIST_W.min(bw - 2.0 * PAD));
+    let x = if input { px + pw - w } else { px };
+    let y = CHIP_Y + CHIP_H + 4.0;
+    let rows = (((bh - 10.0 - y - 2.0 * DEV_PAD) / DEV_H) as usize).clamp(1, n.max(1));
+    (x, y, w, rows as f32 * DEV_H + 2.0 * DEV_PAD, rows)
+}
+
+/// Opaque fill for a list over the panel: the tint, unless text in `fg` would not stand out on it.
+fn list_rgb(tint: (f32, f32, f32), fg: (f32, f32, f32)) -> (f32, f32, f32) {
+    let lum = |c: (f32, f32, f32)| 0.299 * c.0 + 0.587 * c.1 + 0.114 * c.2;
+    if (lum(tint) - lum(fg)).abs() >= 0.5 {
+        tint
+    } else if lum(fg) > 0.5 {
+        (0.10, 0.10, 0.12)
+    } else {
+        (0.96, 0.97, 0.98)
+    }
+}
+
+/// A global microphone shortcut.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MicKey {
+    Mute,
+    Up,
+    Down,
+}
 const TAB_R: f32 = 16.0;
 const PRESS: f32 = 0.95;
 const LIFT: f32 = 1.5;
 const CHIP_Y: f32 = 56.0;
 const CHIP_H: f32 = 24.0;
-const PIN_X: f32 = 64.0; // button x measured from the right edge of the row
-const DEL_X: f32 = 34.0;
 const LIST_Y: f32 = 88.0; // list top: under the tab bar and the filter strip
 
 #[derive(Clone, Copy, PartialEq)]
@@ -272,6 +395,15 @@ enum Mode {
     Open,
 }
 
+/// Parts of the colour picker: shade square, hue strip, "Plain" button, the padding around them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TintPart {
+    Field,
+    Hue,
+    Reset,
+    Pad,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Hover {
     None,
@@ -294,10 +426,16 @@ enum Hover {
     ProfAll,
     /// System tab: show/hide chip for `SYS_ITEMS[i]`.
     SysChip(usize),
-    /// Sound tab: slider / mute of channel n (0 = master, i + 1 = app i), brightness pill.
+    /// Sound tab: slider / mute of channel n (0 = master, MIC = microphone, i + 1 = app i), brightness pill.
     Vol(usize),
     Mute(usize),
     Bri(usize),
+    /// Sound tab: colour button of channel n, part of the open colour picker.
+    Tint(usize),
+    Pick(TintPart),
+    /// Sound tab: device dropdown (true = input), row i of the open list.
+    Dev(bool),
+    DevRow(usize),
     /// Launch app picker: row i of the installed-app list, back button.
     App(usize),
     Back,
@@ -310,11 +448,18 @@ struct Fonts {
     small: IDWriteTextFormat,
     small_r: IDWriteTextFormat,
     center: IDWriteTextFormat,
-    /// Centred bold figure inside the System gauges.
-    num: IDWriteTextFormat,
+    /// Right-aligned bold share on the System cards.
+    val: IDWriteTextFormat,
     hdr: IDWriteTextFormat,
+    /// Centred, for the mic level on the closed orb.
+    hdr_c: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     icon_big: IDWriteTextFormat,
+    /// Device dropdowns: 12 px label and small glyphs.
+    label: IDWriteTextFormat,
+    icon_sm: IDWriteTextFormat,
+    /// Several lines from the top, for text on the clipboard cards.
+    wrap: IDWriteTextFormat,
 }
 
 unsafe fn mk(dw: &IDWriteFactory, family: PCWSTR, size: f32, weight: i32, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
@@ -336,16 +481,23 @@ impl Fonts {
         let ic = w!("Segoe MDL2 Assets");
         let l = DWRITE_TEXT_ALIGNMENT_LEADING;
         let c = DWRITE_TEXT_ALIGNMENT_CENTER;
+        let wrap = mk(dw, ui, 13.0 * k, 400, l)?;
+        wrap.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        wrap.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         Ok(Fonts {
             title: mk(dw, ui, 15.0 * k, 600, l)?,
             body: mk(dw, ui, 13.0 * k, 400, l)?,
             small: mk(dw, ui, 11.0 * k, 400, l)?,
             small_r: mk(dw, ui, 11.0 * k, 400, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             center: mk(dw, ui, 12.0 * k, 400, c)?,
-            num: mk(dw, ui, 15.0 * k, 600, c)?,
+            val: mk(dw, ui, 13.0 * k, 600, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             hdr: mk(dw, ui, 12.0 * k, 600, l)?,
+            hdr_c: mk(dw, ui, 12.0, 600, c)?,
             icon: mk(dw, ic, 15.0, 400, c)?,
             icon_big: mk(dw, ic, 22.0, 400, c)?,
+            label: mk(dw, ui, 12.0 * k, 400, l)?,
+            icon_sm: mk(dw, ic, 11.0, 400, c)?,
+            wrap,
         })
     }
 }
@@ -414,6 +566,73 @@ fn parse_rgb(s: &str) -> (f32, f32, f32) {
     (((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0)
 }
 
+/// Part of the colour picker under a point inside it. The square and the strip also take the padding next to them.
+fn tint_part(x: f32, y: f32) -> TintPart {
+    let (rx, ry, rw, rh) = TINT_RESET;
+    if y < (TINT_FIELD.1 + TINT_FIELD.3 + TINT_HUE.1) / 2.0 {
+        TintPart::Field
+    } else if y < (TINT_HUE.1 + TINT_HUE.3 + ry) / 2.0 {
+        TintPart::Hue
+    } else if (rx..rx + rw).contains(&x) && (ry..ry + rh).contains(&y) {
+        TintPart::Reset
+    } else {
+        TintPart::Pad
+    }
+}
+
+/// Colour (hue 0..360, saturation, value) after pointing at (x, y) in the picker with `part` held.
+fn tint_pick(part: TintPart, x: f32, y: f32, (h, s, v): (f32, f32, f32)) -> (f32, f32, f32) {
+    let along = |at: f32, from: f32, len: f32| ((at - from) / len).clamp(0.0, 1.0);
+    match part {
+        TintPart::Field => (h, along(x, TINT_FIELD.0, TINT_FIELD.2), 1.0 - along(y, TINT_FIELD.1, TINT_FIELD.3)),
+        // On white, grey or black a hue alone would change nothing: start from the full colour.
+        TintPart::Hue if s < 0.05 || v < 0.05 => (along(x, TINT_HUE.0, TINT_HUE.2) * 360.0, 1.0, 1.0),
+        TintPart::Hue => (along(x, TINT_HUE.0, TINT_HUE.2) * 360.0, s, v),
+        TintPart::Reset | TintPart::Pad => (h, s, v),
+    }
+}
+
+/// WCAG relative luminance.
+fn luminance((r, g, b): (f32, f32, f32)) -> f32 {
+    let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+/// WCAG contrast ratio, 1..21.
+fn contrast(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+    a.max(b) / a.min(b)
+}
+
+const INK_DARK: (f32, f32, f32) = (0.04, 0.04, 0.06);
+const INK_LIGHT: (f32, f32, f32) = (1.0, 1.0, 1.0);
+
+/// Glyph colour that reads best on `fill` laid over `under` at opacity `a`.
+fn ink_for(fill: (f32, f32, f32), under: (f32, f32, f32), a: f32) -> (f32, f32, f32) {
+    let mix = |f: f32, u: f32| f * a + u * (1.0 - a);
+    let seen = (mix(fill.0, under.0), mix(fill.1, under.1), mix(fill.2, under.2));
+    if contrast(seen, INK_DARK) >= contrast(seen, INK_LIGHT) { INK_DARK } else { INK_LIGHT }
+}
+
+/// Colour of the soft edge around an app icon: the slider's own hue, shaded towards its glyph colour so it shows on the fill.
+fn glow_rgb(fill: (f32, f32, f32), ink: (f32, f32, f32)) -> (f32, f32, f32) {
+    let mix = |f: f32, i: f32| f + (i - f) * GLOW_SHADE;
+    (mix(fill.0, ink.0), mix(fill.1, ink.1), mix(fill.2, ink.2))
+}
+
+/// The colour dot next to a mute button: darker while the slider is muted.
+fn dot_rgb((r, g, b): (f32, f32, f32), mute: bool) -> (f32, f32, f32) {
+    let k = if mute { TINT_MUTED } else { 1.0 };
+    (r * k, g * k, b * k)
+}
+
+/// One step of a critically damped spring from `pos` moving at `vel` towards `to`. Exact, so the path does not depend on the frame rate.
+fn glide(pos: f32, vel: f32, to: f32, dt: f32) -> (f32, f32) {
+    let (d, e) = (pos - to, (-SCROLL_OMEGA * dt).exp());
+    let k = (vel + SCROLL_OMEGA * d) * dt;
+    (to + (d + k) * e, (vel - SCROLL_OMEGA * k) * e)
+}
+
 fn parse_side(s: &str) -> Side {
     match s {
         "left" => Side::Left,
@@ -463,6 +682,99 @@ fn row_label(e: &clip::Entry) -> String {
     }
 }
 
+/// Text of a clipboard card: line breaks kept, blank lines and indentation dropped.
+fn card_text(e: &clip::Entry) -> String {
+    let head: String = e.s.chars().take(400).collect();
+    let lines: Vec<String> = head
+        .lines()
+        .map(|l| l.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.join("\n")
+}
+
+/// Kind and size shown under a clipboard card.
+fn card_kind(e: &clip::Entry) -> String {
+    let kind = match (e.img, e.files) {
+        (true, _) => "Image",
+        (_, true) if e.s.lines().count() > 1 => "Files",
+        (_, true) => "File",
+        _ => "Text",
+    };
+    let size = if e.files { size_label(e) } else { String::new() };
+    if size.is_empty() { kind.into() } else { format!("{kind} \u{00B7} {size}") }
+}
+
+/// Clipboard card grid. It scrolls by lines: a column on the top edge, a row on the side docks.
+#[derive(Clone, Copy)]
+struct ClipGrid {
+    /// Cards in one line, and lines visible at once.
+    per: usize,
+    lines: usize,
+    w: f32,
+    h: f32,
+    /// Scrolls sideways (top edge) instead of down.
+    across: bool,
+}
+
+impl ClipGrid {
+    /// `cards` is how many are visible at once; the side docks round it up to full pairs.
+    fn new(bw: f32, bh: f32, across: bool, cards: usize) -> ClipGrid {
+        let (cols, rows) = if across { (cards.max(1), 1) } else { (2, cards.div_ceil(2).max(1)) };
+        let w = (bw - 2.0 * PAD - CLIP_GAP * (cols - 1) as f32) / cols as f32;
+        let h = (bh - LIST_Y - CLIP_BOTTOM - CLIP_GAP * (rows - 1) as f32) / rows as f32;
+        if across { ClipGrid { per: rows, lines: cols, w, h, across } } else { ClipGrid { per: cols, lines: rows, w, h, across } }
+    }
+
+    /// Furthest line the grid can scroll to with `n` cards.
+    fn max_scroll(&self, n: usize) -> usize {
+        n.div_ceil(self.per).saturating_sub(self.lines)
+    }
+
+    /// Top-left corner of card `i` at scroll offset `scroll` (lines).
+    fn pos(&self, i: usize, scroll: f32) -> (f32, f32) {
+        let (line, at) = ((i / self.per) as f32 - scroll, (i % self.per) as f32);
+        let (cx, cy) = if self.across { (line, at) } else { (at, line) };
+        (PAD + cx * (self.w + CLIP_GAP), LIST_Y + cy * (self.h + CLIP_GAP))
+    }
+
+    /// Distance from one line to the next.
+    fn pitch(&self) -> f32 {
+        (if self.across { self.w } else { self.h }) + CLIP_GAP
+    }
+
+    /// Lines one wheel notch scrolls: about half of what is visible.
+    fn notch(&self) -> f32 {
+        (self.lines / 2).clamp(1, 3) as f32
+    }
+
+    /// Visible card under (x, y), also mid-scroll; the gaps between cards hit nothing.
+    fn at(&self, x: f32, y: f32, scroll: f32) -> Option<usize> {
+        let along = if self.across { x - PAD } else { y - LIST_Y };
+        if !(0.0..self.lines as f32 * self.pitch() - CLIP_GAP).contains(&along) {
+            return None;
+        }
+        let first = scroll.max(0.0) as usize;
+        (first * self.per..(first + self.lines + 1) * self.per).find(|&i| {
+            let (cx, cy) = self.pos(i, scroll);
+            (cx..cx + self.w).contains(&x) && (cy..cy + self.h).contains(&y)
+        })
+    }
+
+    /// Pin and delete buttons (top-left corners) of a card at (x, y).
+    fn buttons(&self, x: f32, y: f32) -> [(f32, f32); 2] {
+        let bx = x + self.w - 10.0 - CLIP_BTN;
+        [(bx - CLIP_BTN - 4.0, y + 10.0), (bx, y + 10.0)]
+    }
+}
+
+/// Scale that fits an image into a preview: fills it, unless that would hide over 40% of the image.
+fn preview_scale(iw: f32, ih: f32, w: f32, h: f32) -> f32 {
+    let (a, b) = (w / iw.max(1.0), h / ih.max(1.0));
+    let (fit, fill) = (a.min(b), a.max(b));
+    if fit / fill >= 0.6 { fill } else { fit }
+}
+
 /// One System-tab sample.
 #[derive(Clone, Copy)]
 struct Sys {
@@ -476,36 +788,155 @@ struct Sys {
     disk_total: u64,
     /// Uptime second the disk was last queried.
     disk_at: u64,
+    /// Uptime second `gpu_temp` was read at.
+    temp_at: u64,
     uptime_s: u64,
     /// GPU load; None when the counter is missing.
     gpu: Option<f32>,
-    /// Power draw proxy: CPU clock as a share of its base clock; None when the counter is missing.
-    power: Option<f32>,
+    /// Hottest GPU in degrees Celsius; None when no driver reports it.
+    gpu_temp: Option<f32>,
+    /// Current CPU clock in GHz.
+    ghz: Option<f32>,
+    net: Option<sysperf::Net>,
+}
+
+impl Sys {
+    fn disk_used(&self) -> f32 {
+        1.0 - self.disk_free as f32 / self.disk_total.max(1) as f32
+    }
+    /// The figure graphed for one System card (network: Mbps); None without a sensor, or for uptime.
+    fn level(&self, key: &str) -> Option<f32> {
+        match key {
+            "cpu" => Some(self.cpu),
+            "gpu" => self.gpu,
+            "mem" => Some(self.ram),
+            "disk" => Some(self.disk_used()),
+            "net" => self.net.map(|n| n.mbps),
+            "bat" => self.bat.map(|(p, _)| p as f32 / 100.0),
+            _ => None,
+        }
+    }
+    /// (share 0..1, title, detail, needs attention) of one System card.
+    fn card(&self, key: &str) -> Option<(f32, &'static str, String, bool)> {
+        let v = self.level(key)?;
+        Some(match key {
+            "cpu" => (v, "CPU", self.ghz.map_or("Usage".into(), |g| format!("{g:.1} GHz")), v > 0.9),
+            "gpu" => (v, "GPU", self.gpu_temp.map_or("Usage".into(), |t| format!("{t:.0} \u{00B0}C")), v > 0.9),
+            "mem" => (v, "Memory", format!("{:.1} of {:.0} GB", self.ram_used as f64 / GIB, self.ram_total as f64 / GIB), v > 0.9),
+            "disk" => (v, "Disk C", format!("{:.0} GB free", self.disk_free as f64 / GIB), v > 0.9),
+            "net" => (self.net?.load, "Network", format!("{v:.*} Mbps", usize::from(v < 10.0)), false),
+            "bat" => {
+                let charging = self.bat?.1;
+                (v, "Battery", if charging { "Charging" } else { "On battery" }.into(), v < 0.2 && !charging)
+            }
+            _ => return None,
+        })
+    }
 }
 
 /// Every System-tab readout the user can show or hide: (stored key, chip label).
-const SYS_ITEMS: [(&str, &str); 7] = [("cpu", "CPU"), ("gpu", "GPU"), ("mem", "Memory"), ("disk", "Disk"), ("power", "Power"), ("bat", "Battery"), ("up", "Uptime")];
-const SYS_CHIP_Y: f32 = 236.0;
+const SYS_ITEMS: [(&str, &str); 7] = [("cpu", "CPU"), ("gpu", "GPU"), ("mem", "Memory"), ("disk", "Disk"), ("net", "Network"), ("bat", "Battery"), ("up", "Uptime")];
 const SYS_CHIP_H: f32 = 24.0;
+const SYS_CHIP_GAP: f32 = 6.0;
+const SYS_CARD_Y: f32 = 56.0;
+const SYS_GAP: f32 = 12.0;
+const SYS_CARD_R: f32 = 15.0;
+/// Header of a card (name, share and detail) above its graph.
+const SYS_HEAD: f32 = 48.0;
+/// Uptime row under the cards.
+const SYS_UP_H: f32 = 30.0;
+/// Time between samples of the open System tab, and how many each card keeps: half a minute.
+const SYS_EVERY: Duration = Duration::from_millis(500);
+const SYS_POINTS: usize = 64;
+/// Most cards that stay in one row on the top edge.
+const SYS_ROW: usize = 4;
+/// System tab on the top edge: height with a grid of cards; a single row uses the usual `TOP_BOX` height.
+const SYS_BOX: (f32, f32) = (600.0, 372.0);
+const GIB: f64 = 1073741824.0;
 
-/// Chip x-offsets and widths for the System-tab toggles, centred in a content width `cw`.
-fn sys_chip_layout(cw: f32) -> Vec<(f32, f32)> {
-    let widths: Vec<f32> = SYS_ITEMS.iter().map(|(_, l)| l.chars().count() as f32 * 7.0 + 18.0).collect();
-    let gap = 6.0;
-    let total = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
-    let mut x = ((cw - total) / 2.0).max(0.0);
-    widths
-        .into_iter()
-        .map(|w| {
-            let at = (x, w);
-            x += w + gap;
-            at
+/// (x, line, width) of the System-tab toggles, each line centred in a content width `cw`.
+fn sys_chip_layout(cw: f32) -> Vec<(f32, usize, f32)> {
+    let mut lines: Vec<Vec<f32>> = vec![Vec::new()];
+    let mut used = 0.0;
+    for (_, l) in SYS_ITEMS {
+        let w = l.chars().count() as f32 * 7.0 + 18.0;
+        if used > 0.0 && used + w > cw {
+            lines.push(Vec::new());
+            used = 0.0;
+        }
+        used += w + SYS_CHIP_GAP;
+        if let Some(line) = lines.last_mut() {
+            line.push(w);
+        }
+    }
+    let mut out = Vec::new();
+    for (row, line) in lines.iter().enumerate() {
+        let total = line.iter().sum::<f32>() + SYS_CHIP_GAP * (line.len() - 1) as f32;
+        let mut x = ((cw - total) / 2.0).max(0.0);
+        for w in line {
+            out.push((x, row, *w));
+            x += w + SYS_CHIP_GAP;
+        }
+    }
+    out
+}
+
+/// Top of the System-tab toggles, which sit at the bottom of a box `bh` high.
+fn sys_chip_y(bw: f32, bh: f32) -> f32 {
+    let rows = sys_chip_layout(bw - 2.0 * PAD).last().map_or(1, |c| c.1 + 1) as f32;
+    bh - 20.0 - rows * SYS_CHIP_H - (rows - 1.0) * SYS_CHIP_GAP
+}
+
+/// Cards in one row for `n` cards: up to `SYS_ROW` share one row on the top edge, more form a grid.
+fn sys_cols(n: usize, top: bool) -> usize {
+    match (top, n) {
+        (false, _) => 2,
+        (true, n) if n <= SYS_ROW => n,
+        _ => 3,
+    }
+}
+
+/// Rects of `n` equal cards side by side, at most `cols` in a row; a short last row stretches to the full width.
+fn sys_cards(n: usize, cols: usize, x: f32, y: f32, w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let cols = cols.clamp(1, n);
+    let rows = n.div_ceil(cols);
+    let ch = (h - SYS_GAP * (rows - 1) as f32) / rows as f32;
+    (0..n)
+        .map(|i| {
+            let row = i / cols;
+            let in_row = cols.min(n - row * cols) as f32;
+            let cw = (w - SYS_GAP * (in_row - 1.0)) / in_row;
+            (x + (i % cols) as f32 * (cw + SYS_GAP), y + row as f32 * (ch + SYS_GAP), cw, ch)
         })
         .collect()
 }
 
-fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / 1073741824.0)
+/// Outline of a card's graph in card coordinates: (x, line y, floor y). The graph fills the lowest `gh` of the card and
+/// the floor follows the rounded bottom corners, so nothing has to be clipped. `vals` are 0..1, oldest first.
+fn sys_graph(vals: &[f32], w: f32, h: f32, gh: f32, r: f32) -> Vec<(f32, f32, f32)> {
+    let Some(last) = vals.len().checked_sub(1) else { return Vec::new() };
+    let mut xs: Vec<f32> = (0..=last).map(|i| w * i as f32 / last.max(1) as f32).collect();
+    xs.push(w);
+    for k in 0..=6 {
+        let d = r * (1.0 - (k as f32 / 6.0 * std::f32::consts::FRAC_PI_2).cos());
+        xs.extend([d, w - d]);
+    }
+    xs.sort_by(f32::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    xs.into_iter()
+        .map(|x| {
+            let at = x / w * last as f32;
+            let i = (at as usize).min(last);
+            let (a, b) = (vals[i], vals[(i + 1).min(last)]);
+            let v = (a + (b - a) * (at - i as f32)).clamp(0.0, 1.0);
+            let d = (r - x.min(w - x)).max(0.0);
+            let floor = h - (r - (r * r - d * d).max(0.0).sqrt());
+            (x, (h - gh * 0.95 * v).min(floor), floor)
+        })
+        .collect()
 }
 
 /// A named quick-launch set: apps/files that open together or one by one.
@@ -514,6 +945,13 @@ struct Profile {
     name: String,
     #[serde(default)]
     apps: Vec<String>,
+}
+
+/// File types the Launch tab treats as apps.
+const APP_EXTS: [&str; 5] = ["exe", "lnk", "url", "bat", "cmd"];
+
+fn is_app(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|e| APP_EXTS.iter().any(|a| e.eq_ignore_ascii_case(a)))
 }
 
 /// Apps one profile may hold.
@@ -534,6 +972,9 @@ struct Items {
     sel: usize,
     #[serde(default = "default_pins")]
     mix_pins: Vec<String>,
+    /// Slider colours: mixer key (see `tint_key`) to hex; a slider without one uses the plain fill.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    mix_colors: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     notes: Vec<String>,
     /// System-tab readouts the user switched off (keys of `SYS_ITEMS`).
@@ -547,11 +988,22 @@ fn default_pins() -> Vec<String> {
 
 impl Default for Items {
     fn default() -> Items {
-        Items { launch: Vec::new(), profiles: vec![Profile { name: "Main".into(), apps: Vec::new() }], sel: 0, mix_pins: default_pins(), notes: Vec::new(), sys_hide: Vec::new() }
+        Items { launch: Vec::new(), profiles: vec![Profile { name: "Main".into(), apps: Vec::new() }], sel: 0, mix_pins: default_pins(), mix_colors: Default::default(), notes: Vec::new(), sys_hide: Vec::new() }
     }
 }
 
 impl Items {
+    /// Sets or, with None, clears the colour of one slider.
+    fn set_tint(&mut self, key: &str, hex: Option<&str>) {
+        match hex {
+            Some(h) => {
+                self.mix_colors.insert(key.into(), h.into());
+            }
+            None => {
+                self.mix_colors.remove(key);
+            }
+        }
+    }
     fn path() -> std::path::PathBuf {
         let mut p = crate::config::path();
         p.set_file_name("island_items.toml");
@@ -693,15 +1145,13 @@ fn file_name(p: &str) -> &str {
 struct TextCache {
     dw: IDWriteFactory,
     map: std::cell::RefCell<std::collections::HashMap<(String, usize, u32, u32), IDWriteTextLayout>>,
-    /// Flat-capped stroke for gauge arcs, created once.
-    flat: std::cell::RefCell<Option<ID2D1StrokeStyle>>,
 }
 
 impl TextCache {
     const MAX: usize = 600;
 
     fn new(dw: IDWriteFactory) -> TextCache {
-        TextCache { dw, map: Default::default(), flat: Default::default() }
+        TextCache { dw, map: Default::default() }
     }
 
     fn clear(&self) {
@@ -767,9 +1217,64 @@ impl Ctx<'_> {
         self.rt.FillRoundedRectangle(&rr, self.br);
     }
     /// Dark text for use on a light filled shape (e.g. the play button).
-    unsafe fn ink(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, a: f32) {
-        self.br.SetColor(&color(0.04, 0.04, 0.06, a * self.alpha));
+    unsafe fn disc(&self, (r, g, b): (f32, f32, f32), x: f32, y: f32, rad: f32, a: f32) {
+        self.br.SetColor(&color(r, g, b, a * self.alpha));
+        self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: self.ox + x, y: self.oy + y }, radiusX: rad, radiusY: rad }, self.br);
+    }
+    /// Blurred, see-through edge that follows an icon's own shape: its silhouette, stamped in widening rings under it.
+    unsafe fn glow(&self, bmp: &ID2D1Bitmap, (r, g, b): (f32, f32, f32), x: f32, y: f32, size: f32) {
+        // Opacity masks only draw in aliased mode; the bitmap's own alpha keeps the edge smooth.
+        let mode = self.rt.GetAntialiasMode();
+        self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        for (d, a) in ICON_GLOW {
+            self.br.SetColor(&color(r, g, b, a * self.alpha));
+            for i in 0..12 {
+                let (dy, dx) = (i as f32 * std::f32::consts::TAU / 12.0).sin_cos();
+                let to = rect(self.ox + x + dx * d, self.oy + y + dy * d, size, size);
+                self.rt.FillOpacityMask(bmp, self.br, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&to), None);
+            }
+        }
+        self.rt.SetAntialiasMode(mode);
+    }
+    /// Dark backing for a control that sits on a picture, and light text on it.
+    unsafe fn plate(&self, x: f32, y: f32, w: f32, h: f32, r: f32, a: f32) {
+        self.br.SetColor(&color(0.05, 0.05, 0.07, a * self.alpha));
+        self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(self.ox + x, self.oy + y, w, h), radiusX: r, radiusY: r }, self.br);
+    }
+    unsafe fn on_plate(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, a: f32) {
+        self.br.SetColor(&color(1.0, 1.0, 1.0, a * self.alpha));
         self.draw_text(s, f, x, y, w, h);
+    }
+    unsafe fn ink(&self, s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, a: f32) {
+        self.inked(INK_DARK, s, f, x, y, w, h, a);
+    }
+    /// Text in a colour of its own, e.g. from `ink_for`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn inked(&self, (r, g, b): (f32, f32, f32), s: &str, f: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, a: f32) {
+        self.br.SetColor(&color(r, g, b, a * self.alpha));
+        self.draw_text(s, f, x, y, w, h);
+    }
+    /// Rounded rectangle filled with evenly spaced colour stops, left to right or top to bottom.
+    unsafe fn gradient(&self, stops: &[(f32, f32, f32, f32)], down: bool, (x, y, w, h): (f32, f32, f32, f32), rad: f32) -> Result<()> {
+        let last = (stops.len() - 1).max(1) as f32;
+        let stops: Vec<_> = stops
+            .iter()
+            .enumerate()
+            .map(|(i, &(r, g, b, a))| D2D1_GRADIENT_STOP { position: i as f32 / last, color: color(r, g, b, a * self.alpha) })
+            .collect();
+        let (x, y) = (self.ox + x, self.oy + y);
+        let end = if down { D2D_POINT_2F { x, y: y + h } } else { D2D_POINT_2F { x: x + w, y } };
+        let col = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x, y }, endPoint: end };
+        let b = self.rt.CreateLinearGradientBrush(&ends, None, &col)?;
+        self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: rad, radiusY: rad }, &b);
+        Ok(())
+    }
+    /// Picker handle: the picked colour in a white ring with a dark edge, visible on any colour.
+    unsafe fn handle(&self, rgb: (f32, f32, f32), x: f32, y: f32) {
+        self.disc(INK_DARK, x, y, 8.5, 0.55);
+        self.disc(INK_LIGHT, x, y, 7.5, 1.0);
+        self.disc(rgb, x, y, 5.5, 1.0);
     }
     /// Vector transport icon (0 play, 1 pause, 2 previous, 3 next) of half-size `s` centred on (x, y).
     unsafe fn icon(&self, kind: u8, x: f32, y: f32, s: f32, dark: bool, a: f32) {
@@ -809,47 +1314,48 @@ impl Ctx<'_> {
             }
         }
     }
-    /// Donut gauge: faint full track plus a clockwise arc from 12 o'clock covering `f` (0..1), square-ended.
-    unsafe fn ring(&self, x: f32, y: f32, r: f32, w: f32, f: f32, a: f32, warn: bool) {
-        let c = D2D_POINT_2F { x: self.ox + x, y: self.oy + y };
-        self.col(0.12);
-        self.rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: r, radiusY: r }, self.br, w, None);
-        let f = f.clamp(0.0, 1.0);
-        if f <= 0.002 {
+    /// One System card: name, share, detail and the area graph of its recent samples.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sys_card(&self, fo: &Fonts, (x, y, w, h): (f32, f32, f32, f32), share: f32, label: &str, detail: &str, warn: bool, vals: &[f32]) {
+        self.rrect(x, y, w, h, SYS_CARD_R, 0.06);
+        self.text(label, &fo.body, x + 12.0, y + 8.0, w - 76.0, 20.0, 0.66);
+        self.text(&format!("{:.0}%", share * 100.0), &fo.val, x + w - 64.0, y + 8.0, 52.0, 20.0, 0.96);
+        self.text(detail, &fo.label, x + 12.0, y + 27.0, w - 24.0, 16.0, 0.66);
+        let gh = h - SYS_HEAD;
+        let pts = sys_graph(vals, w, h, gh, SYS_CARD_R);
+        if pts.is_empty() || gh < 8.0 {
             return;
         }
-        if warn {
-            self.br.SetColor(&color(1.0, 0.55, 0.45, a * self.alpha));
-        } else {
-            self.col(a);
+        let at = |px: f32, py: f32| D2D_POINT_2F { x: self.ox + x + px, y: self.oy + y + py };
+        let path = |pts: &[(f32, f32)], fill: bool| -> Result<ID2D1PathGeometry> {
+            let geo = self.rt.GetFactory()?.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            sink.BeginFigure(at(pts[0].0, pts[0].1), if fill { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW });
+            for p in &pts[1..] {
+                sink.AddLine(at(p.0, p.1));
+            }
+            sink.EndFigure(if fill { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            sink.Close()?;
+            Ok(geo)
+        };
+        let ink = |a: f32| {
+            if warn {
+                self.br.SetColor(&color(1.0, 0.55, 0.45, a * self.alpha));
+            } else {
+                self.col(a);
+            }
+        };
+        let area: Vec<(f32, f32)> = pts.iter().map(|p| (p.0, p.1)).chain(pts.iter().rev().map(|p| (p.0, p.2))).collect();
+        if let Ok(g) = path(&area, true) {
+            ink(0.14);
+            self.rt.FillGeometry(&g, self.br, None);
         }
-        if f >= 0.999 {
-            self.rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: r, radiusY: r }, self.br, w, None);
-            return;
+        // The line ends where it meets a rounded corner; half the stroke stays inside the card.
+        let line: Vec<(f32, f32)> = pts.iter().filter(|p| p.1 < p.2 - 0.5 || p.2 > h - 0.1).map(|p| (p.0.clamp(0.8, w - 0.8), p.1.min(p.2 - 0.8))).collect();
+        if let Ok(g) = path(&line, false) {
+            ink(0.96);
+            self.rt.DrawGeometry(&g, self.br, 1.6, None);
         }
-        let Ok(fac) = self.rt.GetFactory() else { return };
-        let Ok(geo) = fac.CreatePathGeometry() else { return };
-        let Ok(sink) = geo.Open() else { return };
-        let ang = f * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-        sink.BeginFigure(D2D_POINT_2F { x: c.x, y: c.y - r }, D2D1_FIGURE_BEGIN_HOLLOW);
-        sink.AddArc(&D2D1_ARC_SEGMENT {
-            point: D2D_POINT_2F { x: c.x + r * ang.cos(), y: c.y + r * ang.sin() },
-            size: D2D_SIZE_F { width: r, height: r },
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: if f > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-        });
-        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-        if sink.Close().is_err() {
-            return;
-        }
-        // Flat caps: square arc ends, no rounded corners.
-        let mut flat = self.tl.flat.borrow_mut();
-        if flat.is_none() {
-            let cap = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_FLAT, endCap: D2D1_CAP_STYLE_FLAT, ..Default::default() };
-            *flat = fac.CreateStrokeStyle(&cap, None).ok();
-        }
-        self.rt.DrawGeometry(&geo, self.br, w, flat.as_ref());
     }
     unsafe fn circle(&self, x: f32, y: f32, r: f32, a: f32) {
         self.col(a);
@@ -917,10 +1423,11 @@ pub struct Island {
     /// Row hover lift / press squash progress (0..1) for row `row_i`.
     row_t: f32,
     press_t: f32,
-    /// Tab-switch progress (0..1), slide direction, and the smoothly-chasing scroll offset (rows).
+    /// Tab-switch progress (0..1), slide direction, and the clipboard's gliding scroll offset (lines) and speed.
     tab_a: f32,
     tab_dir: f32,
     scroll_f: f32,
+    scroll_v: f32,
     row_i: usize,
     row_anim: bool,
     s: f32,
@@ -942,7 +1449,8 @@ pub struct Island {
     seek: Option<(String, f64)>,
     /// Row pressed at (screen x, y, index); becomes a drag-out once the mouse moves far enough.
     press: Option<(i32, i32, usize)>,
-    scroll: usize,
+    /// Where the clipboard is scrolled to (lines); a touchpad stops between lines.
+    scroll: f32,
     /// Clipboard filter: 0 all, 1 text, 2 files, 3 images, 4 pinned.
     filter: u8,
     flash: Option<(usize, Instant)>,
@@ -952,17 +1460,36 @@ pub struct Island {
     /// System glance: previous (idle, total) CPU times, last sample, and when it was taken.
     sys_prev: (u64, u64),
     sys: Option<Sys>,
+    /// The System tab on the top edge shows a grid of cards rather than one row.
+    sys_tall: bool,
     sys_t: Instant,
     /// GPU / clock counters, opened on the first System-tab sample (None: unavailable).
     perf: Option<sysperf::Perf>,
     perf_tried: bool,
+    /// Recent figures per `SYS_ITEMS` entry, newest last.
+    sys_hist: [std::collections::VecDeque<f32>; SYS_ITEMS.len()],
     /// Sound tab: playing apps, master (level, muted), brightness (None: no DDC/CI), last refresh,
     /// slider being dragged (channel, or usize::MAX for brightness).
     mix: Vec<mixer::Chan>,
     master: (f32, bool),
+    /// Microphone (level, muted); None: no microphone, or mic controls are off.
+    mic: Option<(f32, bool)>,
+    /// A mic shortcut was just used: the orb shows the level (true) or the mute state until this runs out.
+    mic_note: Option<(bool, Instant)>,
     /// Per-monitor brightness, left to right (None: monitor supports neither DDC/CI nor WMI).
     bri: Vec<Option<f32>>,
     mix_t: Instant,
+    /// Active playback / capture devices, the open dropdown (true = input) and its first visible row.
+    outs: Vec<mixer::Dev>,
+    ins: Vec<mixer::Dev>,
+    dev_open: Option<bool>,
+    /// Sound tab: key of the slider whose colour picker is open.
+    tint_open: Option<String>,
+    /// Colour in the picker (hue 0..360, saturation, value): keeps the hue while the colour is grey.
+    tint_hsv: (f32, f32, f32),
+    /// Part of the picker being dragged.
+    tint_drag: Option<TintPart>,
+    dev_scroll: usize,
     slide: Option<usize>,
     /// "+" app picker: open?, first visible row, cached list (None until scanned), true = mixer pins,
     /// search query, and indexes of `apps` matching it.
@@ -1048,6 +1575,7 @@ impl Island {
                 tab_a: 1.0,
                 tab_dir: 1.0,
                 scroll_f: 0.0,
+                scroll_v: 0.0,
                 row_i: 0,
                 row_anim: false,
                 s: 1.0,
@@ -1065,20 +1593,31 @@ impl Island {
                 drag: None,
                 seek: None,
                 press: None,
-                scroll: 0,
+                scroll: 0.0,
                 filter: 0,
                 flash: None,
                 hud: None,
                 store: clip::Store::load(cfg.history_days),
                 sys_prev: (0, 0),
                 sys: None,
+                sys_tall: false,
                 perf: None,
                 perf_tried: false,
+                sys_hist: Default::default(),
                 sys_t: now.checked_sub(Duration::from_secs(5)).unwrap_or(now),
                 mix: Vec::new(),
                 master: (0.0, false),
+                mic: None,
+                mic_note: None,
                 bri: Vec::new(),
                 mix_t: now.checked_sub(Duration::from_secs(5)).unwrap_or(now),
+                outs: Vec::new(),
+                ins: Vec::new(),
+                dev_open: None,
+                tint_open: None,
+                tint_hsv: (0.0, 0.0, 1.0),
+                tint_drag: None,
+                dev_scroll: 0,
                 slide: None,
                 picker: false,
                 pick_scroll: 0,
@@ -1109,11 +1648,15 @@ impl Island {
         unsafe {
             self.cfg.blur = 0;
             self.side = Side::Top; // the notch-from-the-top layout
+            // `clip-3`: the clipboard with three cards.
+            if let Some(n) = tab.strip_prefix("clip-").and_then(|n| n.parse::<u32>().ok()) {
+                self.cfg.clip_cards = n.clamp(2, 8);
+            }
             self.tab = match tab {
                 "media" => Tab::Media,
-                "sound" => Tab::Sound,
+                "sound" | "sound-out" | "sound-in" | "sound-color" => Tab::Sound,
                 "launch" => Tab::Launch,
-                "system" => Tab::System,
+                "system" | "system-row" => Tab::System,
                 "notes" | "shelf" => Tab::Shelf,
                 _ => Tab::Clip,
             };
@@ -1125,7 +1668,27 @@ impl Island {
                 chan("Discord", 0.45, format!(r"{local}\Discord\Update.exe")),
             ];
             self.master = (0.6, false);
+            self.mic = self.cfg.mic_controls.then_some((0.8, tab == "peek"));
             self.bri = vec![Some(0.72)];
+            let dev = |n: &str, on: bool| mixer::Dev { id: n.into(), name: n.into(), on };
+            self.outs = vec![dev("Speakers \u{00B7} Realtek Audio", true), dev("Headphones \u{00B7} WH-1000XM5", false), dev("LG ULTRAGEAR \u{00B7} NVIDIA High Definition Audio", false)];
+            self.ins = if self.cfg.mic_controls { vec![dev("Microphone \u{00B7} Realtek Audio", false), dev("Headset \u{00B7} WH-1000XM5", true)] } else { Vec::new() };
+            self.dev_open = match tab {
+                "sound-out" => Some(false),
+                "sound-in" => Some(true),
+                _ => None,
+            };
+            if self.dev_open.is_some() {
+                self.hover = Hover::DevRow(1);
+            }
+            for (c, hex) in self.mix.iter().zip(["#39FF14", "#5B1FC4"]) {
+                self.items.mix_colors.insert(c.key.clone(), hex.into());
+            }
+            if tab == "sound-color" {
+                self.open_tint(self.mix.first().map(|c| c.key.clone()));
+                self.hover = Hover::Pick(TintPart::Reset);
+                self.mix[1].mute = true;
+            }
             self.items.notes = vec!["Reply to Sam about the build".into(), "Ship 0.5.4, tidy settings".into()];
             let apps = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
             self.items.profiles = vec![
@@ -1134,12 +1697,18 @@ impl Island {
                 Profile { name: "Focus".into(), apps: apps(&[r"C:\Windows\System32\calc.exe"]) },
             ];
             self.items.sel = 0;
+            let hide: &[&str] = if tab == "system-row" { &["net", "bat", "up"] } else { &[] };
+            self.items.sys_hide = hide.iter().map(|k| k.to_string()).collect();
+            self.seed_clip(); // never the real history: snapshots get shared
+            if self.tab == Tab::Clip {
+                self.hover = Hover::Row(1);
+            }
             if self.tab == Tab::Media {
                 self.seed_media();
             }
-            self.mode = Mode::Open;
+            self.mode = if tab == "peek" { Mode::Peek } else { Mode::Open };
             self.show();
-            self.v = 1.0;
+            self.v = self.target();
             self.vel = 0.0;
             self.tab_a = 1.0;
             self.sample_sys();
@@ -1147,6 +1716,8 @@ impl Island {
                 // Rate counters (GPU, clock) need a second sample.
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 self.sample_sys();
+                self.seed_sys();
+                self.fit_sys(true);
             }
             // Paint until card fade-ins settle; the hidden layered window may refuse the update, the bitmap is drawn either way.
             for _ in 0..40 {
@@ -1186,6 +1757,38 @@ impl Island {
                 return None;
             }
             Some((w, h, px))
+        }
+    }
+
+    /// Snapshot only: sample clipboard entries, using pictures every Windows install has.
+    fn seed_clip(&mut self) {
+        let win = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let now = clip::now();
+        let e = |ago: u64, s: String, size: u64, kind: u8| clip::Entry { t: now - ago, files: kind > 0, s, size, pin: ago == 340, img: kind == 2 };
+        self.store.items = vec![
+            e(4, format!(r"{win}\Web\Screen\img100.jpg"), 846_000, 2),
+            e(70, format!(r"{win}\Web\Wallpaper\Windows\img0.jpg"), 1_204_000, 2),
+            e(340, "Build passed on main.\n\nNext: check the installer on a clean machine, then tag the release and post the notes.".into(), 0, 0),
+            e(900, format!(r"{win}\notepad.exe"), 352_000, 1),
+            e(4000, "https://learn.microsoft.com/en-us/windows/win32/direct2d/direct2d-portal".into(), 0, 0),
+            e(9000, "git status --short".into(), 0, 0),
+            e(90000, format!("{win}\\System32\n{win}\\Fonts"), 0, 1),
+        ];
+    }
+
+    /// Snapshot only: sample figures with some movement, so the cards look like they do in use.
+    fn seed_sys(&mut self) {
+        let Some(mut s) = self.sys else { return };
+        s.gpu = s.gpu.or(Some(0.31));
+        s.bat = s.bat.or(Some((88, true)));
+        for i in 0..SYS_POINTS {
+            let wave = |a: f32, b: f32| (i as f32 * a).sin() * b + (i as f32 * a * 2.7).cos() * b * 0.5;
+            let mut p = s;
+            p.cpu = 0.16 + wave(0.5, 0.06);
+            p.gpu = Some(0.3 + wave(0.3, 0.09));
+            p.net = Some(sysperf::Net { mbps: (24.0 + wave(0.4, 14.0)).max(0.0), load: 0.08 });
+            self.push_sys(&p);
+            self.sys = Some(p);
         }
     }
 
@@ -1245,6 +1848,9 @@ impl Island {
             self.fonts = None;
         }
         let reshoot = cfg.blur != self.cfg.blur || cfg.saturation != self.cfg.saturation;
+        if cfg.clip_cards != self.cfg.clip_cards {
+            self.icons.clear(); // previews are sized to the cards
+        }
         self.cfg = cfg.clone();
         if reshoot {
             self.snap = None;
@@ -1252,15 +1858,24 @@ impl Island {
             self.glass = None;
             self.bg = None;
         }
+        if !cfg.mic_controls {
+            self.mic = None;
+            self.mic_note = None;
+            self.ins.clear();
+            self.dev_open = self.dev_open.filter(|&input| !input);
+        }
         self.side = parse_side(&cfg.side);
         self.rgb = parse_rgb(&cfg.bg);
         self.store.set_days(cfg.history_days);
         if !self.tabs().iter().any(|t| t.2 == self.tab) {
             self.tab = Tab::Clip;
+            self.dev_open = None;
+            self.tint_open = None;
         }
         if !cfg.clip_tools || (self.filter == 3 && !cfg.clip_images) {
             self.filter = 0;
         }
+        self.clamp_scroll();
         if self.shown {
             let was = (self.org, self.px);
             unsafe { self.place() };
@@ -1285,8 +1900,14 @@ impl Island {
             // Grow sideways so every app column (+ the "+" column) and every brightness pill fits.
             let n = self.bri.len().max(1) as f32;
             let need = self.col_x(self.mix.len() + 1) + COL_W + 14.0 + n * BRI_W + (n - 1.0) * BRI_GAP + PAD;
-            let base = if self.side == Side::Top { (TOP_MIN_W, TOP_BOX.1) } else { SIDE_BOX };
+            let base = if self.side == Side::Top { (TOP_MIN_W, TOP_BOX.1 + DEV_ROW) } else { SIDE_BOX };
             return (base.0.max(need).min(1600.0), base.1);
+        }
+        if self.tab == Tab::System && self.side == Side::Top {
+            return (SYS_BOX.0, if self.sys_tall { SYS_BOX.1 } else { TOP_BOX.1 });
+        }
+        if self.tab == Tab::Clip && self.side == Side::Top {
+            return CLIP_BOX;
         }
         if self.side == Side::Top {
             let w = if self.tab == Tab::Media { self.player_w() * np as f32 + t * (TILE_W + TILE_GAP) } else { TOP_MIN_W };
@@ -1316,14 +1937,232 @@ impl Island {
         bx + i as f32 * (BRI_W + BRI_GAP)
     }
 
-    /// Left x of mixer column n (0 = master, then a divider, then apps).
     fn col_x(&self, n: usize) -> f32 {
-        if n == 0 { PAD } else { PAD + COL_W + 16.0 + (n - 1) as f32 * (COL_W + COL_GAP) }
+        mix_col_x(n, self.mic.is_some())
+    }
+
+    /// Mixer ids shown left to right, for `cols` columns of master + apps.
+    fn mix_ids(&self, cols: usize) -> impl Iterator<Item = usize> {
+        std::iter::once(0).chain(self.mic.map(|_| MIC)).chain(1..cols.min(self.mix.len() + 1))
+    }
+
+    /// Stores a fresh mic state, resizing the open mixer when the mic column comes or goes.
+    fn put_mic(&mut self, mic: Option<(f32, bool)>) {
+        let resize = mic.is_some() != self.mic.is_some();
+        self.mic = mic;
+        if resize && self.shown && self.tab == Tab::Sound {
+            unsafe { self.place() };
+        }
+    }
+
+    /// Changes the mic, then reads it back: the island must never claim a mute that did not happen.
+    fn write_mic(&mut self, v: Option<f32>, mute: Option<bool>) {
+        mixer::set_mic(v, mute);
+        MIC_GEN.fetch_add(1, Ordering::AcqRel);
+        self.put_mic(mixer::mic());
+    }
+
+    /// A global mic shortcut: applies it and pops the orb out to show the result.
+    pub fn mic_key(&mut self, key: MicKey) {
+        let Some((v, mute)) = mixer::mic() else {
+            crate::warn!("mic shortcut ignored: no microphone");
+            return;
+        };
+        if self.wheel.is_some_and(|w| w.0 == MIC) {
+            self.wheel = None;
+        }
+        match key {
+            MicKey::Mute => self.write_mic(None, Some(!mute)),
+            MicKey::Up => self.write_mic(Some(v + MIC_STEP), None),
+            MicKey::Down => self.write_mic(Some(v - MIC_STEP), None),
+        }
+        let now = Instant::now();
+        self.mic_note = Some((key != MicKey::Mute, now));
+        // Never over a fullscreen game: the shortcut still works there, just without the orb.
+        if self.mode != Mode::Open && !crate::fullscreen::any() {
+            self.peek_since = now;
+            self.set_mode(Mode::Peek);
+            self.nudge_until = Some(now + MIC_NUDGE);
+        }
+        if self.shown {
+            self.touch();
+        }
     }
 
     fn sample_mix(&mut self) {
-        self.mix_t = Instant::now();
-        sample_mix_async(self.hwnd, self.items.mix_pins.clone());
+        if sample_mix_async(self.hwnd, self.items.mix_pins.clone(), self.cfg.mic_controls) {
+            self.mix_t = Instant::now();
+        }
+    }
+
+    fn devs(&self, input: bool) -> &[mixer::Dev] {
+        if input { &self.ins } else { &self.outs }
+    }
+
+    fn dev_pill(&self, input: bool) -> (f32, f32) {
+        dev_pill(self.cb().0, !self.ins.is_empty(), input)
+    }
+
+    fn dev_list(&self, input: bool) -> (f32, f32, f32, f32, usize) {
+        let (bw, bh) = self.cb();
+        dev_list(bw, bh, !self.ins.is_empty(), input, self.devs(input).len())
+    }
+
+    /// Opens a device list with the device in use in view.
+    fn open_devs(&mut self, input: bool) {
+        let rows = self.dev_list(input).4;
+        let on = self.devs(input).iter().position(|d| d.on).unwrap_or(0);
+        self.dev_scroll = (on + 1).saturating_sub(rows);
+        self.dev_open = Some(input);
+    }
+
+    /// A click while a device list is open: picks a row or moves to the other list; anywhere else only closes it.
+    fn dev_click(&mut self, open: bool, hit: Hover) {
+        self.dev_open = None;
+        match hit {
+            Hover::Dev(input) if input != open => self.open_devs(input),
+            Hover::DevRow(k) => {
+                if let Some(d) = self.devs(open).get(k).filter(|d| !d.on) {
+                    switch_device_async(self.hwnd, d.id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Sound tab, device row: a dropdown for the output and one for the input.
+    unsafe fn draw_devs(&self, c: &Ctx, fo: &Fonts) {
+        for input in [false, true] {
+            let devs = self.devs(input);
+            if input && devs.is_empty() {
+                continue;
+            }
+            let (x, w) = self.dev_pill(input);
+            let open = self.dev_open == Some(input);
+            let hot = self.hover == Hover::Dev(input);
+            let a = if open || hot { 1.0 } else { 0.7 };
+            c.rrect(x, CHIP_Y, w, CHIP_H, 8.0, if open { 0.16 } else if hot { 0.12 } else { 0.06 });
+            c.text(if input { MIC_ON } else { "\u{E767}" }, &fo.icon_sm, x + 6.0, CHIP_Y, 18.0, CHIP_H, a);
+            let name = devs.iter().find(|d| d.on).map_or(if input { "No input device" } else { "No output device" }, |d| d.name.as_str());
+            c.text(name, &fo.label, x + 29.0, CHIP_Y, w - 55.0, CHIP_H, a);
+            if !devs.is_empty() {
+                c.text(if open { "\u{E70E}" } else { "\u{E70D}" }, &fo.icon_sm, x + w - 24.0, CHIP_Y, 18.0, CHIP_H, a * 0.8);
+            }
+        }
+    }
+
+    fn popover_rgb(&self, c: &Ctx) -> (f32, f32, f32) {
+        let t = self.tint();
+        list_rgb((t.0, t.1, t.2), c.fg)
+    }
+
+    /// Opaque floating panel with a hairline edge, for anything opened over the faders.
+    unsafe fn popover(&self, c: &Ctx, x: f32, y: f32, w: f32, h: f32) {
+        let fill = self.popover_rgb(c);
+        for (grow, rgb, a) in [(1.0, fill, 1.0), (1.0, c.fg, 0.2), (0.0, fill, 1.0), (0.0, c.fg, 0.08)] {
+            c.br.SetColor(&color(rgb.0, rgb.1, rgb.2, a * c.alpha));
+            let r = rect(c.ox + x - grow, c.oy + y - grow, w + 2.0 * grow, h + 2.0 * grow);
+            c.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 12.0 + grow, radiusY: 12.0 + grow }, c.br);
+        }
+    }
+
+    /// Key a slider's colour is stored under; None for a column that is gone.
+    fn tint_key(&self, n: usize) -> Option<String> {
+        match n {
+            0 => Some("@master".into()),
+            MIC => Some("@mic".into()),
+            _ => self.mix.get(n - 1).map(|c| c.key.clone()),
+        }
+    }
+
+    /// Top-left of the open colour picker: just above its button, kept inside the panel.
+    fn tint_box(&self) -> Option<(f32, f32)> {
+        let key = self.tint_open.as_ref()?;
+        let (th, cols, _) = self.sound_lay();
+        let n = self.mix_ids(cols).find(|&n| self.tint_key(n).as_ref() == Some(key))?;
+        let x = self.col_x(n) + (COL_W - TINT_BOX.0) / 2.0;
+        Some((x.clamp(PAD, self.cb().0 - PAD - TINT_BOX.0), SND_Y + th + 2.0 - TINT_BOX.1))
+    }
+
+    /// The open colour picker, over the faders.
+    unsafe fn draw_tints(&self, c: &Ctx, fo: &Fonts) -> Result<()> {
+        let (Some((x, y)), Some(key)) = (self.tint_box(), self.tint_open.as_ref()) else { return Ok(()) };
+        self.popover(c, x, y, TINT_BOX.0, TINT_BOX.1);
+        let set = self.items.mix_colors.get(key);
+        let (h, s, v) = self.tint_hsv;
+        let rgb = |h, s, v| <(f32, f32, f32)>::from(crate::theme::hsv(h, s, v));
+        let stop = |(r, g, b): (f32, f32, f32), a: f32| (r, g, b, a);
+        // Shade square: the hue, washed out to white on the left and to black at the bottom.
+        let (fx, fy, fw, fh) = TINT_FIELD;
+        let field = (x + fx, y + fy, fw, fh);
+        c.gradient(&[stop(INK_LIGHT, 1.0), stop(rgb(h, 1.0, 1.0), 1.0)], false, field, 7.0)?;
+        c.gradient(&[(0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)], true, field, 7.0)?;
+        let (hx, hy, hw, hh) = TINT_HUE;
+        let hues: Vec<_> = (0..=6).map(|i| stop(rgb(i as f32 * 60.0, 1.0, 1.0), 1.0)).collect();
+        c.gradient(&hues, false, (x + hx, y + hy, hw, hh), hh / 2.0)?;
+        c.handle(rgb(h, s, v), x + fx + fw * s, y + fy + fh * (1.0 - v));
+        c.handle(rgb(h, 1.0, 1.0), x + hx + hw * h / 360.0, y + hy + hh / 2.0);
+        // Current colour, its code, and the way back to the plain fill.
+        let (rx, ry, rw, rh) = TINT_RESET;
+        c.circle(x + fx + 8.0, y + ry + rh / 2.0, 8.0, 0.25);
+        c.disc(set.map_or(c.fg, |hex| parse_rgb(hex)), x + fx + 8.0, y + ry + rh / 2.0, 7.0, 1.0);
+        c.text(set.map_or("Plain", String::as_str), &fo.small, x + fx + 23.0, y + ry + 3.0, 100.0, 16.0, 0.85);
+        if set.is_some() {
+            let hot = self.hover == Hover::Pick(TintPart::Reset);
+            c.rrect(x + rx, y + ry, rw, rh, rh / 2.0, if hot { 0.2 } else { 0.09 });
+            c.text("Reset", &fo.center, x + rx, y + ry + 2.5, rw, 16.0, if hot { 1.0 } else { 0.75 });
+        }
+        Ok(())
+    }
+
+    /// Opens the colour picker for a slider key (or closes it), starting from the slider's colour.
+    fn open_tint(&mut self, key: Option<String>) {
+        let hex = key.as_ref().and_then(|k| self.items.mix_colors.get(k));
+        self.tint_hsv = hex.and_then(|h| crate::theme::parse_hex(h)).map_or((0.0, 0.0, 1.0), crate::theme::to_hsv);
+        self.tint_open = key;
+    }
+
+    /// Colours the slider from a panel point while a part of the picker is held.
+    fn tint_to(&mut self, x: f32, y: f32) {
+        let (Some(part), Some((px, py)), Some(key)) = (self.tint_drag, self.tint_box(), self.tint_open.clone()) else { return };
+        self.tint_hsv = tint_pick(part, x - px, y - py, self.tint_hsv);
+        let (h, s, v) = self.tint_hsv;
+        self.items.set_tint(&key, Some(&crate::theme::to_hex(crate::theme::hsv(h, s, v))));
+    }
+
+    /// Lets go of the colour picker and stores the colour; true if it was held.
+    fn end_tint_drag(&mut self) -> bool {
+        let held = self.tint_drag.take().is_some();
+        if held {
+            self.items.save();
+        }
+        held
+    }
+
+    /// The open device list, over the faders.
+    unsafe fn draw_dev_list(&self, c: &Ctx, fo: &Fonts) {
+        let Some(input) = self.dev_open else { return };
+        let (x, y, w, h, rows) = self.dev_list(input);
+        self.popover(c, x, y, w, h);
+        let devs = self.devs(input);
+        for (i, (k, d)) in devs.iter().enumerate().skip(self.dev_scroll).take(rows).enumerate() {
+            let ry = y + DEV_PAD + i as f32 * DEV_H;
+            let hot = self.hover == Hover::DevRow(k);
+            if hot {
+                c.rrect(x + DEV_PAD, ry, w - 2.0 * DEV_PAD, DEV_H, 8.0, 0.12);
+            }
+            if d.on {
+                c.text("\u{E73E}", &fo.icon_sm, x + DEV_PAD + 6.0, ry, 18.0, DEV_H, 1.0);
+            }
+            c.text(&d.name, &fo.label, x + DEV_PAD + 30.0, ry, w - 2.0 * DEV_PAD - 40.0, DEV_H, if d.on || hot { 1.0 } else { 0.75 });
+        }
+        // Thin scroll indicator when the list overflows.
+        if devs.len() > rows {
+            let track = rows as f32 * DEV_H;
+            let th = (track * rows as f32 / devs.len() as f32).max(16.0);
+            let ty = y + DEV_PAD + (track - th) * self.dev_scroll as f32 / (devs.len() - rows) as f32;
+            c.rrect(x + w - 5.0, ty, 3.0, th, 1.5, 0.3);
+        }
     }
 
     /// Level 0..1 from a y inside a track of height th starting at SND_Y.
@@ -1342,10 +2181,13 @@ impl Island {
         self.set_level(n, Self::level(y, th), true);
     }
 
-    /// Current level of mixer id `n` (0 master, i+1 app i, usize::MAX-i brightness i).
+    /// Current level of mixer id `n` (0 master, MIC microphone, i+1 app i, usize::MAX-i brightness i).
     fn level_of(&self, n: usize) -> Option<f32> {
         if n > usize::MAX - 64 {
             return self.bri.get(usize::MAX - n).copied().flatten();
+        }
+        if n == MIC {
+            return self.mic.map(|m| m.0);
         }
         if n == 0 { Some(self.master.0) } else { self.mix.get(n - 1).map(|c| c.vol) }
     }
@@ -1357,6 +2199,17 @@ impl Island {
             if let Some(b) = self.bri.get_mut(i) {
                 *b = Some(v);
                 if hw { push_brightness(i, v); }
+            }
+            return;
+        }
+        if n == MIC {
+            // Unlike the speakers, moving the fader keeps the mute: a mic must not go live by accident.
+            if let Some(m) = self.mic.as_mut() {
+                m.0 = v;
+                if hw {
+                    mixer::set_mic(Some(v), None);
+                    MIC_GEN.fetch_add(1, Ordering::AcqRel);
+                }
             }
             return;
         }
@@ -1372,6 +2225,12 @@ impl Island {
 
     fn toggle_mute(&mut self, n: usize) {
         self.wheel = None;
+        if n == MIC {
+            if let Some((_, mute)) = self.mic {
+                self.write_mic(None, Some(!mute));
+            }
+            return;
+        }
         if n == 0 {
             self.master.1 = !self.master.1;
             mixer::set_master(None, Some(self.master.1));
@@ -1465,9 +2324,32 @@ impl Island {
         if self.side == Side::Top { (h, w / 2.0) } else { (w, h / 2.0) }
     }
 
-    /// Clipboard rows that fit under the tab bar and the filter strip.
-    fn rows(&self) -> usize {
-        (((self.cb().1 - LIST_Y - 16.0 + ROW_GAP) / ROW_PITCH) as usize).max(1)
+    fn clip_grid(&self) -> ClipGrid {
+        let (bw, bh) = self.cb();
+        ClipGrid::new(bw, bh, self.side == Side::Top, self.cfg.clip_cards as usize)
+    }
+
+    /// Keeps the clipboard scroll in range after cards went away.
+    fn clamp_scroll(&mut self) {
+        self.scroll = self.scroll.min(self.clip_grid().max_scroll(self.view().len()) as f32);
+    }
+
+    /// Back to the newest card, without a glide.
+    fn reset_scroll(&mut self) {
+        self.scroll = 0.0;
+        self.scroll_f = 0.0;
+        self.scroll_v = 0.0;
+    }
+
+    /// The cards move under a still cursor: hover follows what is under it now.
+    fn rehover(&mut self) {
+        let mut pt = POINT::default();
+        // A pressed card keeps its press, it may become a drag.
+        if self.press.is_some() || unsafe { GetCursorPos(&mut pt) }.is_err() || !unsafe { ScreenToClient(self.hwnd, &mut pt) }.as_bool() {
+            return;
+        }
+        let (ox, oy) = self.co();
+        self.hover = self.hit(pt.x as f32 / self.s - ox, pt.y as f32 / self.s - oy);
     }
 
     /// Enabled tabs with their x and width; Clip and Media are always there.
@@ -1674,20 +2556,24 @@ impl Island {
                 }
             }
             if m != Mode::Open {
+                self.dev_open = None;
+                self.tint_open = None;
                 self.hover = Hover::None;
-                if self.drag.take().is_some() {
+                if self.drag.take().is_some() | self.end_tint_drag() {
                     let _ = ReleaseCapture();
                 }
                 self.store.save();
             }
+        }
+        if m == Mode::Peek && self.cfg.mic_controls {
+            self.sample_mix(); // the orb shows a muted mic
         }
         if m != Mode::Hidden {
             self.step_cover(f32::INFINITY); // first paint already has the right colour
         }
         if m == Mode::Open {
             unsafe { self.capture() };
-            self.scroll = 0;
-            self.scroll_f = 0.0;
+            self.reset_scroll();
             self.tab_a = 1.0;
         }
         if self.instant() {
@@ -1697,12 +2583,33 @@ impl Island {
         self.touch();
     }
 
+    /// Picks the System tab's height for the cards it shows. While the tab is open it only grows (`shrink` false):
+    /// a shorter panel would slip out from under the pointer.
+    unsafe fn fit_sys(&mut self, shrink: bool) {
+        if self.tab != Tab::System {
+            return;
+        }
+        if self.sys.is_none() {
+            self.sample_sys();
+        }
+        let Some(s) = self.sys else { return };
+        let n = SYS_ITEMS.iter().filter(|(k, _)| self.items.sys_shown(k) && s.level(k).is_some()).count();
+        let tall = n > SYS_ROW || (self.sys_tall && !shrink);
+        if tall != self.sys_tall {
+            self.sys_tall = tall;
+            if self.shown {
+                self.place();
+            }
+        }
+    }
+
     unsafe fn show(&mut self) {
         let v = self.ordered();
         let (p, t) = Self::counts(&v);
         self.players = p.max(1);
         self.tiles = t;
         self.pw = Self::fit(&v, self.players);
+        self.fit_sys(true);
         self.place();
         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1831,17 +2738,14 @@ impl Island {
             self.tab_a = if instant { 1.0 } else { (self.tab_a + dt / 0.2).min(1.0) };
             moving = true;
         }
-        // Smooth scroll: chase the target row offset exponentially.
-        let tgt = self.scroll as f32;
-        if self.scroll_f != tgt {
-            if instant {
-                self.scroll_f = tgt;
-            } else {
-                self.scroll_f += (tgt - self.scroll_f) * (1.0 - (-dt * 20.0).exp());
-                if (tgt - self.scroll_f).abs() < 0.01 {
-                    self.scroll_f = tgt;
-                }
+        // Smooth scroll: glide to the target line, keeping the speed when the wheel moves it on.
+        if self.scroll_f != self.scroll {
+            (self.scroll_f, self.scroll_v) = glide(self.scroll_f, self.scroll_v, self.scroll, dt);
+            if instant || ((self.scroll - self.scroll_f).abs() < 0.002 && self.scroll_v.abs() < 0.05) {
+                self.scroll_f = self.scroll;
+                self.scroll_v = 0.0;
             }
+            self.rehover();
             moving = true;
         }
         moving
@@ -1892,6 +2796,14 @@ impl Island {
                 self.dirty = true;
             }
         }
+        if let Some((_, t)) = self.mic_note {
+            if t.elapsed() < MIC_NOTE {
+                flashing = true;
+            } else {
+                self.mic_note = None;
+                self.dirty = true;
+            }
+        }
         if let Some((_, _, t)) = self.hud {
             if t.elapsed() < Duration::from_millis(1400) {
                 flashing = true;
@@ -1907,14 +2819,13 @@ impl Island {
                 }
             }
         }
-        if self.mode == Mode::Open && self.tab == Tab::System && now.duration_since(self.sys_t) >= Duration::from_secs(1) {
-            // Repaint only when a shown figure changes.
-            let key = |s: Option<Sys>| s.map(|s| ((s.cpu * 100.0) as u32, (s.ram * 100.0) as u32, s.bat, s.uptime_s / 60, s.disk_free >> 26, s.gpu.map(|g| (g * 100.0) as u32), s.power.map(|p| (p * 100.0) as u32)));
-            let before = key(self.sys);
-            unsafe { self.sample_sys() };
-            if key(self.sys) != before {
-                self.dirty = true;
+        if self.mode == Mode::Open && self.tab == Tab::System && now.duration_since(self.sys_t) >= SYS_EVERY {
+            // Every sample moves the graphs along.
+            unsafe {
+                self.sample_sys();
+                self.fit_sys(false); // a sensor may only answer from the second sample on
             }
+            self.dirty = true;
         }
         if self.mode == Mode::Open && self.tab == Tab::Sound && self.slide.is_none() && self.wheel.is_none() && now.duration_since(self.mix_t) >= Duration::from_secs(1) {
             let before = (self.mix.clone(), self.master);
@@ -2002,7 +2913,7 @@ impl Island {
                 }
             }
             Mode::Open => {
-                if inside(self.screen_rect(emax, hmax, 12)) || self.drag.is_some() || self.press.is_some() {
+                if inside(self.screen_rect(emax, hmax, 12)) || self.drag.is_some() || self.press.is_some() || self.tint_drag.is_some() {
                     self.off_since = None;
                 } else {
                     let since = *self.off_since.get_or_insert(now);
@@ -2149,6 +3060,7 @@ impl Island {
     }
 
     /// The closed notch: a dark orb carrying the Beam L mark, scaled by q, at opacity a.
+    /// A muted mic, or a mic shortcut just used, takes the place of the mark.
     unsafe fn orb(&self, rt: &ID2D1DCRenderTarget, br: &ID2D1SolidColorBrush, q: f32, a: f32) -> Result<()> {
         if q <= 0.02 || a <= 0.0 {
             return Ok(());
@@ -2164,6 +3076,21 @@ impl Island {
         rt.FillEllipse(&el(r), br);
         br.SetColor(&color(1.0, 1.0, 1.0, 0.15 * a));
         rt.DrawEllipse(&el(r - 0.5 / self.s), br, 1.0 / self.s, None);
+        if let (Some((v, mute)), Some(fo)) = (self.mic, self.fonts.as_ref()) {
+            if mute || self.mic_note.is_some() {
+                let pct = format!("{:.0}", v * 100.0);
+                let (s, f) = match self.mic_note {
+                    Some((true, _)) => (pct.as_str(), &fo.hdr_c),
+                    _ => (if mute { MIC_OFF } else { MIC_ON }, &fo.icon),
+                };
+                br.SetColor(&if mute { color(1.0, 0.42, 0.42, a) } else { color(1.0, 1.0, 1.0, a) });
+                let w: Vec<u16> = s.encode_utf16().collect();
+                rt.SetTransform(&Matrix3x2 { M11: q, M12: 0.0, M21: 0.0, M22: q, M31: cx * (1.0 - q), M32: cy * (1.0 - q) });
+                rt.DrawText(&w, f, &rect(cx - 15.0, cy - 10.0, 30.0, 20.0), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                rt.SetTransform(&Matrix3x2::identity());
+                return Ok(());
+            }
+        }
         // Beam L in a 64-unit box drawn 18 units wide.
         let k = 18.0 * q / 64.0;
         let (x0, y0) = (cx - 32.0 * k, cy - 32.0 * k);
@@ -2503,13 +3430,15 @@ impl Island {
         if let Some(b) = self.icons.get(path) {
             return b.clone();
         }
-        if self.icons.len() > 300 {
+        let g = self.clip_grid();
+        let side = (g.w.max(g.h) * self.s).clamp(THUMB_PX, THUMB_MAX);
+        if self.icons.len() as f32 > ICON_CACHE * (THUMB_PX / side).powi(2) {
             self.icons.clear();
         }
         if self.wic.is_none() {
             self.wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
         }
-        let bmp = self.wic.as_ref().and_then(|wic| if img { thumb(rt, wic, path) } else { shell_icon(rt, wic, path) });
+        let bmp = self.wic.as_ref().and_then(|wic| if img { thumb(rt, wic, path, side) } else { shell_icon(rt, wic, path) });
         self.icons.insert(path.to_string(), bmp.clone());
         bmp
     }
@@ -2608,10 +3537,12 @@ impl Island {
             }
             c.text("Clear", &fo.small, bw - PAD - 46.0, CHIP_Y, 46.0, CHIP_H, 0.6);
             let view = self.view();
-            let sf = self.scroll_f.max(0.0);
-            let first = sf.floor() as usize;
-            let frac = sf - first as f32;
-            let icons: Vec<Option<ID2D1Bitmap>> = (0..self.rows() + 1)
+            let g = self.clip_grid();
+            // On whole pixels, or text and card edges round apart and shimmer while they move.
+            let px = g.pitch() * self.s;
+            let sf = (self.scroll_f.max(0.0) * px).round() / px;
+            let first = sf.floor() as usize * g.per;
+            let icons: Vec<Option<ID2D1Bitmap>> = (0..(g.lines + 1) * g.per)
                 .map(|i| {
                     let e = self.store.items.get(*view.get(first + i)?)?;
                     if !e.files {
@@ -2632,105 +3563,152 @@ impl Island {
                 c.text(t, &fo.center, PAD, 140.0, cw, 24.0, 0.7);
                 c.text(s, &fo.center, PAD, 166.0, cw, 18.0, 0.4);
             }
-            let lh = ROW_PITCH * self.rows() as f32;
-            rt.PushAxisAlignedClip(&rect(ox, oy + LIST_Y - 4.0, bw, lh + 4.0), D2D1_ANTIALIAS_MODE_ALIASED);
-            for i in 0..self.rows() + 1 {
+            let (_, bh) = self.cb();
+            rt.PushAxisAlignedClip(&rect(ox + PAD - 4.0, oy + LIST_Y - 4.0, cw + 8.0, bh - LIST_Y - CLIP_BOTTOM + 8.0), D2D1_ANTIALIAS_MODE_ALIASED);
+            for (i, icon) in icons.iter().enumerate() {
                 let Some(&idx) = view.get(first + i) else { break };
                 let Some(e) = items.get(idx) else { break };
-                let y = LIST_Y + ROW_PITCH * (i as f32 - frac);
-                let hot = matches!(self.hover, Hover::Row(h) | Hover::Pin(h) | Hover::Del(h) if h == idx);
+                let (x, y) = g.pos(first + i, sf);
+                let (w, h) = (g.w, g.h);
+                let hot = self.hover_row(idx);
                 let tools = self.cfg.clip_tools;
                 let flashing = matches!(self.flash, Some((fi, _)) if fi == idx);
                 let lifted = idx == self.row_i && alpha >= 1.0 && (self.row_t > 0.0 || self.press_t > 0.0);
                 if lifted {
                     let e = |t: f32| t * t * (3.0 - 2.0 * t);
                     let z = 1.0 - (1.0 - PRESS) * e(self.press_t);
-                    let (cx, cy) = (ox + PAD + cw / 2.0, oy + y + ROW_H / 2.0);
+                    let (cx, cy) = (ox + x + w / 2.0, oy + y + h / 2.0);
                     rt.SetTransform(&Matrix3x2 { M11: z, M12: 0.0, M21: 0.0, M22: z, M31: cx * (1.0 - z), M32: cy * (1.0 - z) - LIFT * e(self.row_t) });
                 }
-                c.rrect(PAD, y, cw, ROW_H, 16.0, if flashing { 0.18 } else if hot { 0.14 } else { 0.06 });
-                if hot {
-                    c.rrect(PAD, y + 12.0, 3.0, 18.0, 1.5, 0.9);
-                }
-                let glyph = if flashing { "\u{E73E}" } else if e.files { "\u{E8A5}" } else { "\u{E8C8}" };
-                c.rrect(PAD + 10.0, y + 6.0, 30.0, 30.0, 12.0, if flashing { 0.22 } else { 0.09 });
-                match (&icons[i], flashing) {
-                    (Some(bmp), false) if e.img => {
-                        // Thumbnail: fit inside the 30px tile, keep aspect.
+                c.rrect(x, y, w, h, CLIP_R, if hot || flashing { 0.14 } else { 0.07 });
+                let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 6.0 - CLIP_FOOT);
+                match icon {
+                    Some(bmp) if e.img => {
+                        c.rrect(px, py, pw, ph, CLIP_R - 5.0, 0.06);
                         let s = bmp.GetSize();
-                        let k = 26.0 / s.width.max(s.height);
+                        let k = preview_scale(s.width, s.height, pw, ph);
                         let (tw, th) = (s.width * k, s.height * k);
-                        let d = rect(ox + PAD + 25.0 - tw / 2.0, oy + y + 21.0 - th / 2.0, tw, th);
-                        rt.DrawBitmap(bmp, Some(&d), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        let (dx, dy) = (ox + px + (pw - tw) / 2.0, oy + py + (ph - th) / 2.0);
+                        let (vw, vh) = (tw.min(pw), th.min(ph));
+                        let d = rect(ox + px + (pw - vw) / 2.0, oy + py + (ph - vh) / 2.0, vw, vh);
+                        let r = if vw < pw || vh < ph { 4.0 } else { CLIP_R - 5.0 };
+                        let bp = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+                        let brp = D2D1_BRUSH_PROPERTIES { opacity: alpha, transform: Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy } };
+                        let b = rt.CreateBitmapBrush(bmp, Some(&bp), Some(&brp))?;
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: d, radiusX: r, radiusY: r }, &b);
                     }
-                    (Some(bmp), false) => {
-                        let d = rect(ox + PAD + 13.0, oy + y + 9.0, 24.0, 24.0);
-                        rt.DrawBitmap(bmp, Some(&d), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-                    }
-                    _ => c.text(glyph, &fo.icon, PAD + 10.0, y + 6.0, 30.0, 30.0, if flashing { 1.0 } else { 0.7 }),
-                }
-                let sz = if e.files { size_label(e) } else { String::new() };
-                let lw = if sz.is_empty() { cw - 50.0 - 52.0 } else { cw - 50.0 - 52.0 - 64.0 };
-                c.text(&row_label(e), &fo.body, PAD + 50.0, y, lw, ROW_H, 1.0);
-                if !sz.is_empty() {
-                    let x = if hot && !flashing { cw - 98.0 - 64.0 - if tools { 6.0 } else { 0.0 } } else { cw - 48.0 - 64.0 };
-                    c.text(&sz, &fo.small_r, PAD + x, y, 60.0, ROW_H, 0.45);
-                }
-                if hot && !flashing && tools {
-                    // Pin and delete buttons replace the age on hover.
-                    for (bx, glyph, h, a) in [(PIN_X, if e.pin { "\u{E77A}" } else { "\u{E718}" }, Hover::Pin(idx), if e.pin { 1.0 } else { 0.7 }), (DEL_X, "\u{E74D}", Hover::Del(idx), 0.7)] {
-                        let bx = cw - bx;
-                        if self.hover == h {
-                            c.rrect(PAD + bx, y + 9.0, 24.0, 24.0, 8.0, 0.16);
+                    _ if e.files => {
+                        let iy = py + (ph - 64.0) / 2.0;
+                        match icon {
+                            Some(bmp) => rt.DrawBitmap(bmp, Some(&rect(ox + x + w / 2.0 - 18.0, oy + iy, 36.0, 36.0)), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                            None => c.text(if e.img { "\u{EB9F}" } else { "\u{E8A5}" }, &fo.icon_big, x, iy, w, 36.0, 0.7),
                         }
-                        c.text(glyph, &fo.icon, PAD + bx, y + 9.0, 24.0, 24.0, if self.hover == h { 1.0 } else { a });
+                        c.text(&row_label(e), &fo.center, x + 10.0, iy + 44.0, w - 20.0, 20.0, 1.0);
                     }
-                } else if hot && !flashing {
-                    c.text("Click to copy", &fo.small_r, PAD + cw - 98.0, y, 90.0, ROW_H, 0.55);
+                    _ => c.text(&card_text(e), &fo.wrap, x + 12.0, y + 11.0, w - 24.0, h - 11.0 - CLIP_FOOT - 4.0, 0.95),
+                }
+                let fy = y + h - CLIP_FOOT;
+                if hot && !tools {
+                    c.text("Click to copy", &fo.small, x + 12.0, fy, w - 24.0, CLIP_FOOT, 0.7);
                 } else {
+                    let lead = if e.pin { 18.0 } else { 0.0 };
                     if e.pin {
-                        c.text("\u{E718}", &fo.icon, PAD + cw - 66.0, y, 18.0, ROW_H, 0.8);
+                        c.text("\u{E718}", &fo.icon_sm, x + 10.0, fy, 16.0, CLIP_FOOT, 0.9);
                     }
-                    c.text(&age(e.t), &fo.small_r, PAD + cw - 48.0, y, 40.0, ROW_H, 0.45);
+                    c.text(&card_kind(e), &fo.small, x + 12.0 + lead, fy, w - 64.0 - lead, CLIP_FOOT, 0.62);
+                    c.text(&age(e.t), &fo.small_r, x + w - 52.0, fy, 40.0, CLIP_FOOT, 0.62);
+                }
+                if flashing {
+                    // Copied: a tick over the preview.
+                    c.plate(x + w / 2.0 - 20.0, py + ph / 2.0 - 20.0, 40.0, 40.0, 20.0, 0.72);
+                    c.on_plate("\u{E73E}", &fo.icon, x + w / 2.0 - 20.0, py + ph / 2.0 - 20.0, 40.0, 40.0, 1.0);
+                } else if hot && tools {
+                    let [pin, del] = g.buttons(x, y);
+                    for ((bx, by), glyph, h) in [(pin, if e.pin { "\u{E77A}" } else { "\u{E718}" }, Hover::Pin(idx)), (del, "\u{E74D}", Hover::Del(idx))] {
+                        let on = self.hover == h;
+                        c.plate(bx, by, CLIP_BTN, CLIP_BTN, 8.0, if on { 0.92 } else { 0.66 });
+                        c.on_plate(glyph, &fo.icon_sm, bx, by, CLIP_BTN, CLIP_BTN, if on { 1.0 } else { 0.85 });
+                    }
                 }
                 if lifted {
                     rt.SetTransform(&Matrix3x2::identity());
                 }
             }
             rt.PopAxisAlignedClip();
+            // Position bar, only when there is more to scroll to.
+            let max = g.max_scroll(view.len());
+            if max > 0 {
+                let track = 72.0;
+                let len = track * g.lines as f32 / (max + g.lines) as f32;
+                let at = (track - len) * (sf / max as f32).min(1.0);
+                c.rrect((bw - track) / 2.0, bh - 13.0, track, 4.0, 2.0, 0.1);
+                c.rrect((bw - track) / 2.0 + at, bh - 13.0, len, 4.0, 2.0, 0.6);
+            }
             return Ok(());
         }
 
-        if self.tab == Tab::Sound {
+        if self.tab == Tab::Sound && !self.picking() {
+            self.draw_devs(&c, &fo);
             let (th, cols, bx) = self.sound_lay();
+            let ids = self.mix_ids(cols);
+            let mic = self.mic.unwrap_or_default();
             let mix = std::mem::take(&mut self.mix);
             // Vertical track: rounded capsule, fill grows up from a circular base holding the glyph.
-            let track = |x: f32, w: f32, h: f32, v: f32, mute: bool, hot: bool| {
+            let track = |x: f32, w: f32, h: f32, v: f32, mute: bool, hot: bool, hex: Option<&str>| {
                 c.rrect(x, SND_Y, w, h, w / 2.0, if hot { 0.18 } else { 0.12 });
                 let fh = w + (h - w) * v;
-                c.rrect(x, SND_Y + h - fh, w, fh, w / 2.0, if mute { 0.35 } else { 0.92 });
+                let (r, g, b) = hex.map_or(c.fg, parse_rgb);
+                c.br.SetColor(&color(r, g, b, if mute { FILL_MUTED_A } else { FILL_A } * c.alpha));
+                c.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(c.ox + x, c.oy + SND_Y + h - fh, w, fh), radiusX: w / 2.0, radiusY: w / 2.0 }, c.br);
             };
-            for n in 0..cols.min(mix.len() + 1) {
+            let t = self.tint();
+            let ink = |hex: Option<&str>, mute: bool| ink_for(hex.map_or(c.fg, parse_rgb), (t.0, t.1, t.2), if mute { FILL_MUTED_A } else { FILL_A });
+            for n in ids {
                 let cx = self.col_x(n);
-                let (v, mute, name) = if n == 0 { (self.master.0, self.master.1, "Master") } else { (mix[n - 1].vol, mix[n - 1].mute, mix[n - 1].name.as_str()) };
+                let (v, mute, name) = if n == 0 { (self.master.0, self.master.1, "Master") } else if n == MIC { (mic.0, mic.1, "Mic") } else { (mix[n - 1].vol, mix[n - 1].mute, mix[n - 1].name.as_str()) };
                 let tx = cx + (COL_W - 36.0) / 2.0;
-                track(tx, 36.0, th, v, mute, self.hover == Hover::Vol(n) || self.slide == Some(n));
+                let key = match n {
+                    0 => "@master",
+                    MIC => "@mic",
+                    _ => mix[n - 1].key.as_str(),
+                };
+                let hex = self.items.mix_colors.get(key).cloned();
+                let hex = hex.as_deref();
+                track(tx, 36.0, th, v, mute, self.hover == Hover::Vol(n) || self.slide == Some(n), hex);
                 let gy = SND_Y + th - 36.0;
-                if n == 0 {
-                    c.ink(if mute { "\u{E74F}" } else { "\u{E767}" }, &fo.icon, tx, gy + 9.0, 36.0, 20.0, 0.85);
+                let glyph = match (n == MIC, mute) {
+                    (true, true) => MIC_OFF,
+                    (true, false) => MIC_ON,
+                    (false, true) => "\u{E74F}",
+                    (false, false) => "\u{E767}",
+                };
+                if n == 0 || n == MIC {
+                    c.inked(ink(hex, mute), glyph, &fo.icon, tx, gy + 9.0, 36.0, 20.0, 0.9);
                 } else {
                     match self.icon(rt, &mix[n - 1].path, false) {
-                        Some(bmp) => rt.DrawBitmap(&bmp, Some(&rect(ox + tx + 8.0, oy + gy + 8.0, 20.0, 20.0)), alpha * if mute { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
-                        None => c.ink("\u{E8D6}", &fo.icon, tx, gy + 9.0, 36.0, 20.0, 0.85),
+                        Some(bmp) => {
+                            // App icons bring their own colours: a soft shade of the fill keeps them apart from it.
+                            if !mute {
+                                c.glow(&bmp, glow_rgb(hex.map_or(c.fg, parse_rgb), ink(hex, false)), tx + 8.0, gy + 8.0, 20.0);
+                            }
+                            rt.DrawBitmap(&bmp, Some(&rect(ox + tx + 8.0, oy + gy + 8.0, 20.0, 20.0)), alpha * if mute { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        }
+                        None => c.inked(ink(hex, mute), "\u{E8D6}", &fo.icon, tx, gy + 9.0, 36.0, 20.0, 0.9),
                     }
                 }
                 // Mute button under the track.
                 let my = SND_Y + th + 6.0;
                 let hot = self.hover == Hover::Mute(n);
-                c.rrect(cx + (COL_W - MUTE_D) / 2.0, my, MUTE_D, MUTE_D, MUTE_D / 2.0, if mute { 0.22 } else if hot { 0.14 } else { 0.06 });
-                c.text(if mute { "\u{E74F}" } else { "\u{E767}" }, &fo.icon, cx, my + 5.0, COL_W, 18.0, if mute || hot { 1.0 } else { 0.6 });
+                let mx = cx + MUTE_X;
+                c.rrect(mx, my, MUTE_D, MUTE_D, MUTE_D / 2.0, if mute { 0.22 } else if hot { 0.14 } else { 0.06 });
+                c.text(glyph, &fo.icon, mx, my + 5.0, MUTE_D, 18.0, if mute || hot { 1.0 } else { 0.6 });
+                // Colour button: a dot in the slider's colour, darker while muted.
+                let (dx, dy) = (mx + MUTE_D + TINT_W / 2.0 + 1.0, my + MUTE_D / 2.0);
+                let hot = self.hover == Hover::Tint(n) || self.tint_open.as_deref() == Some(key);
+                c.circle(dx, dy, 9.0, if hot { 0.3 } else { 0.1 });
+                c.disc(dot_rgb(hex.map_or(c.fg, parse_rgb), mute), dx, dy, 5.0, if hot { 1.0 } else { 0.85 });
                 c.text(name, &fo.center, cx - 2.0, my + MUTE_D + 3.0, COL_W + 4.0, 16.0, 0.6);
-                if n == 0 {
+                if n == if self.mic.is_some() { MIC } else { 0 } {
                     c.rrect(cx + COL_W + 7.0, SND_Y + 8.0, 1.0, th + MUTE_D - 10.0, 0.5, 0.12);
                 }
             }
@@ -2750,8 +3728,8 @@ impl Island {
                 let label = if n > 1 { format!("{}", i + 1) } else { String::new() };
                 match self.bri.get(i).copied().flatten() {
                     Some(v) => {
-                        track(x, BRI_W, ph, v, false, hot);
-                        c.ink("\u{E706}", &fo.icon_big, x, SND_Y + ph - BRI_W / 2.0 - 14.0, BRI_W, 28.0, 0.85);
+                        track(x, BRI_W, ph, v, false, hot, None);
+                        c.inked(ink(None, false), "\u{E706}", &fo.icon_big, x, SND_Y + ph - BRI_W / 2.0 - 14.0, BRI_W, 28.0, 0.85);
                         let t = if n > 1 { format!("{label} \u{00B7} {:.0}%", v * 100.0) } else { format!("{:.0}%", v * 100.0) };
                         c.text(&t, &fo.center, x - 6.0, SND_Y + ph + 3.0, BRI_W + 12.0, 16.0, 0.6);
                     }
@@ -2763,6 +3741,8 @@ impl Island {
                     }
                 }
             }
+            self.draw_tints(&c, &fo)?;
+            self.draw_dev_list(&c, &fo);
             return Ok(());
         }
 
@@ -2774,58 +3754,33 @@ impl Island {
             let cw = bw - 2.0 * PAD;
             let up = s.uptime_s;
             let up = if up >= 86400 { format!("{}d {}h", up / 86400, up / 3600 % 24) } else { format!("{}h {}m", up / 3600, up / 60 % 60) };
-            let disk = 1.0 - s.disk_free as f32 / s.disk_total.max(1) as f32;
-            // (key, fraction, label, detail, warn); readouts without a sensor on this machine are left out.
             let shown = |k: &str| self.items.sys_shown(k);
-            let mut g: Vec<(&str, f32, &str, String, bool)> = Vec::new();
-            if shown("cpu") {
-                g.push(("cpu", s.cpu, "CPU", "Usage".into(), s.cpu > 0.9));
-            }
-            if let (true, Some(f)) = (shown("gpu"), s.gpu) {
-                g.push(("gpu", f, "GPU", "Usage".into(), f > 0.9));
-            }
-            if shown("mem") {
-                let detail = if cw / 6.0 < 90.0 { gb(s.ram_used) } else { format!("{} / {}", gb(s.ram_used), gb(s.ram_total)) };
-                g.push(("mem", s.ram, "Memory", detail, s.ram > 0.9));
-            }
-            if shown("disk") {
-                g.push(("disk", disk, "Disk C:", format!("{:.0} GB free", s.disk_free as f64 / 1073741824.0), disk > 0.9));
-            }
-            if let (true, Some(f)) = (shown("power"), s.power) {
-                g.push(("power", f, "Power", "CPU clock".into(), false));
-            }
-            if let (true, Some((p, chg))) = (shown("bat"), s.bat) {
-                let f = p as f32 / 100.0;
-                g.push(("bat", f, "Battery", if chg { "Charging".into() } else { "On battery".into() }, f < 0.2 && !chg));
-            }
-            // One row of gauges, side by side.
-            let (mut r, mut cy) = (0.0, 56.0);
-            if !g.is_empty() {
-                let slot = cw / g.len() as f32;
-                r = (slot / 2.0 - 10.0).min(34.0);
-                cy = 68.0 + r;
-                for (i, (_, f, label, detail, warn)) in g.iter().enumerate() {
-                    let x = PAD + slot * i as f32;
-                    let cx = x + slot / 2.0;
-                    c.ring(cx, cy, r, 12.0, *f, 1.0, *warn);
-                    c.text(&format!("{:.0}%", f * 100.0), &fo.num, x, cy - 12.0, slot, 24.0, 0.95);
-                    c.text(label, &fo.center, x, cy + r + 8.0, slot, 18.0, 0.85);
-                    c.text(detail, &fo.center, x + 2.0, cy + r + 26.0, slot - 4.0, 16.0, 0.45);
-                }
+            let chip_y = sys_chip_y(bw, self.cb().1);
+            let up_y = chip_y - SYS_GAP - SYS_UP_H;
+            let bottom = if shown("up") { up_y } else { chip_y } - SYS_GAP;
+            // Readouts without a sensor on this machine are left out.
+            let cards: Vec<_> = SYS_ITEMS.iter().enumerate().filter(|(_, (k, _))| shown(k)).filter_map(|(i, (k, _))| Some((i, *k, s.card(k)?))).collect();
+            let cols = sys_cols(cards.len(), self.side == Side::Top);
+            for ((i, key, (share, label, detail, warn)), at) in cards.iter().zip(sys_cards(cards.len(), cols, PAD, SYS_CARD_Y, cw, bottom - SYS_CARD_Y)) {
+                let hist = &self.sys_hist[*i];
+                // Traffic is drawn against its own recent peak: a share of a gigabit link would be a flat line.
+                let top = if *key == "net" { hist.iter().fold(1.0f32, |a, b| a.max(*b)) } else { 1.0 };
+                let vals: Vec<f32> = hist.iter().map(|v| v / top).collect();
+                c.sys_card(&fo, at, *share, label, detail, *warn, &vals);
             }
             if shown("up") {
-                let y = if g.is_empty() { 68.0 } else { cy + r + 52.0 };
-                c.rrect(PAD, y, cw, 34.0, 12.0, 0.06);
-                c.text("\u{E823}", &fo.icon, PAD + 8.0, y, 24.0, 34.0, 0.75);
-                c.text("Uptime", &fo.body, PAD + 38.0, y, cw - 170.0, 34.0, 0.9);
-                c.text(&up, &fo.small_r, PAD + cw - 140.0, y, 130.0, 34.0, 0.6);
+                c.rrect(PAD, up_y, cw, SYS_UP_H, 11.0, 0.06);
+                c.text("\u{E823}", &fo.icon, PAD + 8.0, up_y, 24.0, SYS_UP_H, 0.66);
+                c.text("Uptime", &fo.body, PAD + 38.0, up_y, cw - 170.0, SYS_UP_H, 0.66);
+                c.text(&up, &fo.val, PAD + cw - 142.0, up_y, 130.0, SYS_UP_H, 0.96);
             }
             // Toggle chips: lit = shown. Always listed, so a hidden readout can be brought back.
-            for (i, ((key, label), (cx, w))) in SYS_ITEMS.iter().zip(sys_chip_layout(cw)).enumerate() {
+            for (i, ((key, label), (cx, row, w))) in SYS_ITEMS.iter().zip(sys_chip_layout(cw)).enumerate() {
                 let on = shown(key);
                 let hot = self.hover == Hover::SysChip(i);
-                c.rrect(PAD + cx, SYS_CHIP_Y, w, SYS_CHIP_H, 8.0, if on { 0.16 } else if hot { 0.1 } else { 0.05 });
-                c.text(label, &fo.center, PAD + cx, SYS_CHIP_Y, w, SYS_CHIP_H, if on { 1.0 } else if hot { 0.7 } else { 0.4 });
+                let y = chip_y + row as f32 * (SYS_CHIP_H + SYS_CHIP_GAP);
+                c.rrect(PAD + cx, y, w, SYS_CHIP_H, 8.0, if on { 0.16 } else if hot { 0.1 } else { 0.05 });
+                c.text(label, &fo.center, PAD + cx, y, w, SYS_CHIP_H, if on { 1.0 } else if hot { 0.7 } else { 0.4 });
             }
             return Ok(());
         }
@@ -3142,14 +4097,44 @@ impl Island {
         }
         if self.tab == Tab::System {
             let cw = bw - 2.0 * PAD;
-            if (SYS_CHIP_Y..SYS_CHIP_Y + SYS_CHIP_H).contains(&y) {
-                if let Some(i) = sys_chip_layout(cw).iter().position(|(cx, w)| (PAD + cx..PAD + cx + w).contains(&x)) {
-                    return Hover::SysChip(i);
-                }
+            let y0 = sys_chip_y(bw, self.cb().1);
+            let hit = |&(cx, row, w): &(f32, usize, f32)| {
+                let cy = y0 + row as f32 * (SYS_CHIP_H + SYS_CHIP_GAP);
+                (PAD + cx..PAD + cx + w).contains(&x) && (cy..cy + SYS_CHIP_H).contains(&y)
+            };
+            if let Some(i) = sys_chip_layout(cw).iter().position(hit) {
+                return Hover::SysChip(i);
             }
             return Hover::None;
         }
-        if self.tab == Tab::Sound {
+        if self.tab == Tab::Sound && !self.picking() {
+            if let Some(input) = self.dev_open {
+                let (lx, ly, lw, lh, rows) = self.dev_list(input);
+                if (lx..lx + lw).contains(&x) && (ly..ly + lh).contains(&y) {
+                    let i = ((y - ly - DEV_PAD) / DEV_H).floor();
+                    let k = self.dev_scroll + i.max(0.0) as usize;
+                    return if i >= 0.0 && (i as usize) < rows && k < self.devs(input).len() { Hover::DevRow(k) } else { Hover::None };
+                }
+            }
+            // The picker is drawn over the device chips, so it takes their clicks too.
+            if self.dev_open.is_none() {
+                if let Some((px, py)) = self.tint_box() {
+                    if (px..px + TINT_BOX.0).contains(&x) && (py..py + TINT_BOX.1).contains(&y) {
+                        return Hover::Pick(tint_part(x - px, y - py));
+                    }
+                }
+            }
+            if (CHIP_Y..CHIP_Y + CHIP_H).contains(&y) {
+                for input in [false, true] {
+                    let (px, pw) = self.dev_pill(input);
+                    if !self.devs(input).is_empty() && (px..px + pw).contains(&x) {
+                        return Hover::Dev(input);
+                    }
+                }
+            }
+            if self.dev_open.is_some() {
+                return Hover::None; // the faders are behind the list
+            }
             let (th, cols, bx) = self.sound_lay();
             for i in 0..self.bri.len() {
                 let px = Self::pill_x(bx, i);
@@ -3161,7 +4146,7 @@ impl Island {
             if (ax..ax + COL_W).contains(&x) && (SND_Y..SND_Y + th + MUTE_D + 24.0).contains(&y) {
                 return Hover::Add;
             }
-            for n in 0..cols.min(self.mix.len() + 1) {
+            for n in self.mix_ids(cols) {
                 let cx = self.col_x(n);
                 if !(cx..cx + COL_W).contains(&x) {
                     continue;
@@ -3170,7 +4155,7 @@ impl Island {
                     return Hover::Vol(n);
                 }
                 if (SND_Y + th + 6.0..SND_Y + th + 6.0 + MUTE_D).contains(&y) {
-                    return Hover::Mute(n);
+                    return if x < cx + MUTE_X + MUTE_D { Hover::Mute(n) } else { Hover::Tint(n) };
                 }
             }
             return Hover::None;
@@ -3236,22 +4221,21 @@ impl Island {
                     }
                 }
             }
-            if (PAD..bw - PAD).contains(&x) && y >= LIST_Y {
-                let i = ((y - LIST_Y) / ROW_PITCH) as usize;
-                let view = self.view();
-                if i < self.rows() && (y - LIST_Y) - ROW_PITCH * i as f32 <= ROW_H {
-                    if let Some(&idx) = view.get(self.scroll + i) {
-                        if self.cfg.clip_tools {
-                            let rx = bw - PAD - x; // distance from the row's right edge
-                            if (PIN_X - 24.0..PIN_X).contains(&rx) && self.hover_row(idx) {
-                                return Hover::Pin(idx);
-                            }
-                            if (DEL_X - 24.0..DEL_X).contains(&rx) && self.hover_row(idx) {
-                                return Hover::Del(idx);
-                            }
+            let g = self.clip_grid();
+            if let Some(i) = g.at(x, y, self.scroll_f) {
+                if let Some(&idx) = self.view().get(i) {
+                    if self.cfg.clip_tools && self.hover_row(idx) {
+                        let (cx, cy) = g.pos(i, self.scroll_f);
+                        let over = |(bx, by): (f32, f32)| (bx..bx + CLIP_BTN).contains(&x) && (by..by + CLIP_BTN).contains(&y);
+                        let [pin, del] = g.buttons(cx, cy);
+                        if over(pin) {
+                            return Hover::Pin(idx);
                         }
-                        return Hover::Row(idx);
+                        if over(del) {
+                            return Hover::Del(idx);
+                        }
                     }
+                    return Hover::Row(idx);
                 }
             }
             return Hover::None;
@@ -3458,15 +4442,23 @@ impl Island {
         } else {
             self.sys.map(|s| s.disk_at).unwrap_or(now_s)
         };
+        // Temperature opens every adapter and moves slowly: every other second is enough.
+        let (gpu_temp, temp_at) = match self.sys {
+            Some(s) if now_s.saturating_sub(s.temp_at) < 2 => (s.gpu_temp, s.temp_at),
+            _ => (sysperf::gpu_temp(), now_s),
+        };
         let used = m.ullTotalPhys.saturating_sub(m.ullAvailPhys);
         if !self.perf_tried {
             self.perf_tried = true;
             self.perf = sysperf::Perf::new();
         }
-        let (gpu, power) = self.perf.as_mut().map_or((None, None), |p| p.sample());
-        self.sys = Some(Sys {
-            gpu,
-            power,
+        let r = self.perf.as_mut().map_or_else(Default::default, |p| p.sample());
+        let s = Sys {
+            gpu: r.gpu,
+            gpu_temp,
+            temp_at,
+            ghz: r.ghz,
+            net: r.net,
             cpu,
             ram: used as f32 / m.ullTotalPhys.max(1) as f32,
             ram_used: used,
@@ -3476,7 +4468,21 @@ impl Island {
             disk_total: total,
             disk_at,
             uptime_s: now_s,
-        });
+        };
+        self.sys = Some(s);
+        self.push_sys(&s);
+    }
+
+    /// Appends one sample to every graph; a new graph starts as a level line at its first figure.
+    fn push_sys(&mut self, s: &Sys) {
+        for (h, (key, _)) in self.sys_hist.iter_mut().zip(SYS_ITEMS) {
+            let Some(v) = s.level(key) else { continue };
+            if h.is_empty() {
+                h.extend([v; SYS_POINTS]);
+            }
+            h.pop_front();
+            h.push_back(v);
+        }
     }
 
     fn hover_row(&self, idx: usize) -> bool {
@@ -3516,7 +4522,8 @@ impl Island {
             }
             self.store.save();
             if self.mode == Mode::Open {
-                self.scroll = 0;
+                self.scroll = 0.0;
+                self.rehover();
                 self.touch();
             } else if self.mode == Mode::Hidden && self.cfg.copy_nudge {
                 // Copy nudge: pop the peek pill briefly, then pointer() retracts it.
@@ -3575,19 +4582,43 @@ impl Island {
                     self.touch();
                 }
                 WM_MIX => {
-                    if let Some((apps, master)) = MIX.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let snap = MIX.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(MixSnap { apps, master, mic, mic_gen, outs, ins }) = snap {
+                        let ins = if self.cfg.mic_controls { ins } else { Vec::new() };
+                        if outs != self.outs || ins != self.ins {
+                            self.outs = outs;
+                            self.ins = ins;
+                            // An open list follows the change; one that ran empty closes.
+                            if let Some(input) = self.dev_open.take().filter(|&i| !self.devs(i).is_empty()) {
+                                self.open_devs(input);
+                            }
+                            self.hover = Hover::None;
+                            self.touch();
+                        }
                         let master = master.unwrap_or(self.master);
+                        // Keep our own mic state if it was changed (or switched off) after this poll began.
+                        let mic = if !self.cfg.mic_controls || mic_gen != MIC_GEN.load(Ordering::Acquire) { self.mic } else { mic };
                         // Skip while dragging so the poll never fights the finger; repaint only on change.
-                        if self.slide.is_none() && self.wheel.is_none() && (apps != self.mix || master != self.master) {
-                            let grow = apps.len() != self.mix.len();
+                        if self.slide.is_none() && self.wheel.is_none() && self.tint_drag.is_none() && (apps != self.mix || master != self.master || mic != self.mic) {
+                            let grow = apps.len() != self.mix.len() || mic.is_some() != self.mic.is_some();
                             self.mix = apps;
                             self.master = master;
+                            self.mic = mic;
+                            // The app whose colour picker was open is gone: close the picker too.
+                            if self.tint_open.is_some() && self.tint_box().is_none() {
+                                self.tint_open = None;
+                            }
                             if grow && self.shown && self.tab == Tab::Sound {
                                 self.place(); // width follows the app count
                             }
                             self.touch();
                         }
                     }
+                }
+                WM_DEV => {
+                    // Overdue, so the next tick retries if a poll is still running.
+                    self.mix_t = self.mix_t.checked_sub(Duration::from_secs(5)).unwrap_or(self.mix_t);
+                    self.sample_mix();
                 }
                 WM_CHAR if self.mode == Mode::Open && (self.picking() || self.edit.is_some() || self.pedit) => {
                     let Some(ch) = char::from_u32(wp.0 as u32) else { return Some(LRESULT(0)) };
@@ -3640,6 +4671,8 @@ impl Island {
                         paths.push(String::from_utf16_lossy(&buf[..len]));
                     }
                     DragFinish(h);
+                    // Off the Launch tab the new tile would go unseen, so only apps are taken there.
+                    paths.retain(|p| self.tab == Tab::Launch || is_app(p));
                     if !paths.is_empty() && self.cfg.tab_launch {
                         self.items.add(paths);
                         self.touch();
@@ -3650,6 +4683,11 @@ impl Island {
                     if self.drag.is_some() {
                         self.drag = Some(self.scrub_frac(self.drag_p, x));
                         self.touch();
+                    }
+                    if self.tint_drag.is_some() {
+                        self.tint_to(x, y);
+                        self.touch();
+                        return Some(LRESULT(0));
                     }
                     if let Some(n) = self.slide {
                         self.slide_to(n, y);
@@ -3667,14 +4705,14 @@ impl Island {
                             if self.tab != Tab::Clip {
                                 if let Some(p) = self.list().get(i).cloned() {
                                     if down {
-                                        clip::drag(&clip::Entry { t: 0, files: true, s: p, size: 0, pin: false, img: false });
+                                        clip::drag(self.hwnd, &clip::Entry { t: 0, files: true, s: p, size: 0, pin: false, img: false });
                                     } else {
                                         open_path(&p);
                                     }
                                 }
                             } else if let Some(e) = self.store.items.get(i).cloned() {
                                 if down {
-                                    clip::drag(&e);
+                                    clip::drag(self.hwnd, &e);
                                 } else if clip::write(self.hwnd, &e) {
                                     self.own_seq = GetClipboardSequenceNumber();
                                     self.flash = Some((i, Instant::now()));
@@ -3700,7 +4738,35 @@ impl Island {
                     if self.pedit && self.hit(x, y) != Hover::Prof(self.items.sel) {
                         self.end_pedit();
                     }
-                    match self.hit(x, y) {
+                    let hit = self.hit(x, y);
+                    if let (Some(open), false) = (self.dev_open, matches!(hit, Hover::Tab(_))) {
+                        self.dev_click(open, hit);
+                        self.hover = self.hit(x, y);
+                        self.touch();
+                        return Some(LRESULT(0));
+                    }
+                    if let (Some(key), false) = (self.tint_open.clone(), matches!(hit, Hover::Tab(_))) {
+                        // A click anywhere else closes the picker; another colour button moves it.
+                        match hit {
+                            Hover::Pick(TintPart::Pad) => {}
+                            Hover::Pick(TintPart::Reset) => {
+                                self.items.set_tint(&key, None);
+                                self.items.save();
+                                self.open_tint(Some(key));
+                            }
+                            Hover::Pick(part) => {
+                                self.tint_drag = Some(part);
+                                SetCapture(self.hwnd);
+                                self.tint_to(x, y);
+                            }
+                            Hover::Tint(n) if self.tint_key(n).as_ref() != Some(&key) => self.open_tint(self.tint_key(n)),
+                            _ => self.tint_open = None,
+                        }
+                        self.hover = self.hit(x, y);
+                        self.touch();
+                        return Some(LRESULT(0));
+                    }
+                    match hit {
                         Hover::Scrub(i) if self.duration(i) > 0.0 => {
                             self.drag_p = i;
                             self.drag = Some(self.scrub_frac(i, x));
@@ -3715,15 +4781,18 @@ impl Island {
                                 self.tab_a = 0.0;
                             }
                             self.tab = t;
+                            self.dev_open = None;
+                            self.tint_open = None;
                             self.picker = false;
                             self.edit = None;
                             self.end_pedit();
-                            self.scroll_f = 0.0;
+                            self.reset_scroll();
                             self.hover = Hover::None;
                             if t == Tab::Sound {
                                 self.sample_mix();
                                 read_brightness(self.hwnd);
                             }
+                            self.fit_sys(true);
                             if self.shown {
                                 self.place();
                             }
@@ -3752,24 +4821,23 @@ impl Island {
                             self.store.clear();
                             self.store.save();
                             self.flash = None;
-                            self.scroll = 0;
-                            self.scroll_f = 0.0;
+                            self.reset_scroll();
                         }
                         Hover::Chip(f) => {
                             self.filter = f;
-                            self.scroll = 0;
-                            self.scroll_f = 0.0;
+                            self.reset_scroll();
                         }
                         Hover::Pin(i) => {
                             self.store.toggle_pin(i);
                             self.store.save();
+                            self.clamp_scroll();
                         }
                         Hover::Del(i) => {
                             self.store.remove(i);
                             self.store.save();
                             self.flash = None;
                             self.hover = Hover::None;
-                            self.scroll = self.scroll.min(self.view().len().saturating_sub(self.rows()));
+                            self.clamp_scroll();
                         }
                         Hover::Item(i) if self.tab == Tab::Shelf => {
                             self.edit = if self.edit == Some(i) { None } else { Some(i) };
@@ -3822,6 +4890,7 @@ impl Island {
                         Hover::SysChip(i) => {
                             if let Some((key, _)) = SYS_ITEMS.get(i) {
                                 self.items.toggle_sys(key);
+                                self.fit_sys(false);
                                 self.dirty = true;
                             }
                         }
@@ -3855,12 +4924,14 @@ impl Island {
                             self.slide_to(usize::MAX - i, y);
                         }
                         Hover::Mute(n) => self.toggle_mute(n),
+                        Hover::Tint(n) => self.open_tint(self.tint_key(n)),
+                        Hover::Dev(input) => self.open_devs(input),
                         _ => {}
                     }
                     self.touch();
                 }
                 WM_LBUTTONUP => {
-                    if self.slide.take().is_some() {
+                    if self.slide.take().is_some() | self.end_tint_drag() {
                         let _ = ReleaseCapture();
                         self.touch();
                     }
@@ -3888,15 +4959,22 @@ impl Island {
                     }
                 }
                 WM_CAPTURECHANGED => {
-                    if self.drag.take().is_some() | self.press.take().is_some() | self.slide.take().is_some() {
+                    if self.drag.take().is_some() | self.press.take().is_some() | self.slide.take().is_some() | self.end_tint_drag() {
                         self.touch();
                     }
                 }
                 WM_RBUTTONUP => {
                     if self.mode == Mode::Open {
+                        if self.end_tint_drag() {
+                            let _ = ReleaseCapture();
+                        }
+                        if self.dev_open.take().is_some() | self.tint_open.take().is_some() {
+                            self.touch();
+                            return Some(LRESULT(0));
+                        }
                         let (x, y) = self.panel_pt(lp);
                         let h = self.hit(x, y);
-                        if let (Tab::Sound, Hover::Vol(n) | Hover::Mute(n)) = (self.tab, h) {
+                        if let (Tab::Sound, Hover::Vol(n) | Hover::Mute(n) | Hover::Tint(n)) = (self.tab, h) {
                             // Right-click an app column: unpin it (it still shows while playing).
                             if let Some(key) = n.checked_sub(1).and_then(|k| self.mix.get(k)).map(|c| c.key.clone()) {
                                 self.items.mix_pins.retain(|q| !q.eq_ignore_ascii_case(&key));
@@ -3923,7 +5001,7 @@ impl Island {
                             self.store.remove(i);
                             self.flash = None;
                             self.store.save();
-                            self.scroll = self.scroll.min(self.view().len().saturating_sub(self.rows()));
+                            self.clamp_scroll();
                             self.hover = Hover::None;
                             self.touch();
                         }
@@ -3945,6 +5023,16 @@ impl Island {
                     }
                     // Sound tab: wheel (up or right = louder) eases the hovered fader toward a target.
                     if self.tab == Tab::Sound && !self.picking() {
+                        if let Some(input) = self.dev_open {
+                            let last = self.devs(input).len().saturating_sub(self.dev_list(input).4);
+                            let was = self.dev_scroll;
+                            self.dev_scroll = if delta > 0 { was.saturating_sub(1) } else { (was + 1).min(last) };
+                            if self.dev_scroll != was {
+                                self.hover = Hover::None; // re-hit on next mouse move
+                                self.touch();
+                            }
+                            return Some(LRESULT(0));
+                        }
                         let id = match self.hover {
                             Hover::Vol(n) | Hover::Mute(n) => Some(n),
                             Hover::Bri(i) => Some(usize::MAX - i),
@@ -3961,7 +5049,7 @@ impl Island {
                         }
                         return Some(LRESULT(0));
                     }
-                    if msg != WM_MOUSEWHEEL {
+                    if msg != WM_MOUSEWHEEL && self.tab != Tab::Clip {
                         return Some(LRESULT(0));
                     }
                     // Precision touchpads send deltas under 120; still move one step.
@@ -4002,10 +5090,12 @@ impl Island {
                     if self.tab != Tab::Clip {
                         return Some(LRESULT(0));
                     }
-                    let max =self.view().len().saturating_sub(self.rows()) as i32;
-                    let n = (self.scroll as i32 - notches * 2).clamp(0, max) as usize;
-                    if n != self.scroll {
-                        self.scroll = n;
+                    let g = self.clip_grid();
+                    // Tilting right (positive) moves forward, the opposite of rolling up. Touchpads send small deltas: they scroll by just as much.
+                    let turn = if msg == WM_MOUSEWHEEL { -delta } else { delta } as f32 / 120.0;
+                    let to = (self.scroll + turn * g.notch()).clamp(0.0, g.max_scroll(self.view().len()) as f32);
+                    if to != self.scroll {
+                        self.scroll = to;
                         self.touch();
                     }
                 }
@@ -4215,8 +5305,8 @@ unsafe fn cover_palette(wic: &IWICImagingFactory, bytes: &[u8]) -> Option<[f32; 
     Some(p)
 }
 
-/// A saved clipboard image shrunk to fit 64x64, so the cache holds a few KB, not a full screenshot.
-unsafe fn thumb(rt: &ID2D1DCRenderTarget, wic: &IWICImagingFactory, path: &str) -> Option<ID2D1Bitmap> {
+/// A saved clipboard image shrunk to `side` pixels, so the cache does not hold full screenshots.
+unsafe fn thumb(rt: &ID2D1DCRenderTarget, wic: &IWICImagingFactory, path: &str, side: f32) -> Option<ID2D1Bitmap> {
     let bytes = std::fs::read(path).ok()?;
     let stream = wic.CreateStream().ok()?;
     stream.InitializeFromMemory(&bytes).ok()?;
@@ -4227,7 +5317,7 @@ unsafe fn thumb(rt: &ID2D1DCRenderTarget, wic: &IWICImagingFactory, path: &str) 
     if w == 0 || h == 0 {
         return None;
     }
-    let k = (64.0 / w.max(h) as f32).min(1.0);
+    let k = (side / w.max(h) as f32).min(1.0);
     let (tw, th) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
     let sc = wic.CreateBitmapScaler().ok()?;
     sc.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant).ok()?;
@@ -4367,6 +5457,14 @@ mod text_cache_tests {
     }
 
     #[test]
+    fn icon_glow_keeps_the_slider_hue() {
+        let (r, g, b) = glow_rgb((0.22, 1.0, 0.08), INK_DARK);
+        assert!(g > r && g > b && g < 1.0, "darker green on neon green");
+        let (r, g, b) = glow_rgb((0.36, 0.12, 0.77), INK_LIGHT);
+        assert!(b > r && r > g && g > 0.12, "lighter purple on purple");
+    }
+
+    #[test]
     fn same_text_and_box_reuses_the_layout() {
         unsafe {
             let (c, f) = setup();
@@ -4403,11 +5501,218 @@ mod text_cache_tests {
 }
 
 #[cfg(test)]
+mod mic_tests {
+    use super::*;
+
+    #[test]
+    fn mic_column_sits_between_master_and_apps() {
+        let step = COL_W + COL_GAP;
+        assert_eq!(mix_col_x(0, true), mix_col_x(0, false));
+        assert_eq!(mix_col_x(MIC, true), PAD + step);
+        // Apps move over by exactly one column, and none overlaps the mic.
+        for n in 1..5 {
+            assert_eq!(mix_col_x(n, true), mix_col_x(n, false) + step);
+        }
+        assert!(mix_col_x(1, true) >= mix_col_x(MIC, true) + COL_W);
+    }
+
+    #[test]
+    fn mic_id_is_not_a_brightness_id() {
+        assert!(!(MIC > usize::MAX - 64));
+    }
+}
+
+#[cfg(test)]
+mod dev_tests {
+    use super::*;
+
+    #[test]
+    fn dropdowns_share_the_row_without_overlap() {
+        for bw in [SIDE_BOX.0, TOP_MIN_W, 900.0] {
+            let (out, inp) = (dev_pill(bw, true, false), dev_pill(bw, true, true));
+            assert_eq!(out.0, PAD);
+            assert!(out.0 + out.1 < inp.0);
+            assert!((inp.0 + inp.1 - (bw - PAD)).abs() < 0.01);
+            assert_eq!(dev_pill(bw, false, false), (PAD, bw - 2.0 * PAD)); // no microphone: full width
+        }
+        assert!(CHIP_Y + CHIP_H < SND_Y);
+    }
+
+    #[test]
+    fn list_stays_inside_the_panel() {
+        for (bw, bh) in [SIDE_BOX, (TOP_MIN_W, TOP_BOX.1 + DEV_ROW), (900.0, TOP_BOX.1 + DEV_ROW)] {
+            for (both, input) in [(true, false), (true, true), (false, false)] {
+                for n in [1, 3, 40] {
+                    let (x, y, w, h, rows) = dev_list(bw, bh, both, input, n);
+                    assert!(x >= PAD - 0.01 && x + w <= bw - PAD + 0.01, "{bw} {input} {n}");
+                    assert!(y >= CHIP_Y + CHIP_H && y + h <= bh);
+                    assert!(rows >= 1 && rows <= n);
+                }
+            }
+        }
+        assert_eq!(dev_list(TOP_MIN_W, TOP_BOX.1 + DEV_ROW, true, false, 3).4, 3);
+    }
+
+    #[test]
+    fn five_clip_cards_fill_the_top_dock() {
+        let g = ClipGrid::new(CLIP_BOX.0, CLIP_BOX.1, true, 5);
+        assert_eq!((g.per, g.lines), (1, 5));
+        let (x, y) = g.pos(4, 0.0);
+        assert!((x + g.w - (CLIP_BOX.0 - PAD)).abs() < 0.01, "the fifth card ends at the right margin");
+        assert!(y + g.h < CLIP_BOX.1);
+        assert_eq!((g.max_scroll(0), g.max_scroll(5), g.max_scroll(8)), (0, 0, 3));
+    }
+
+    #[test]
+    fn side_dock_clip_cards_scroll_by_row() {
+        let g = ClipGrid::new(SIDE_BOX.0, SIDE_BOX.1, false, 5);
+        assert_eq!((g.per, g.lines), (2, 3));
+        let (x, y) = g.pos(5, 0.0);
+        assert!((x + g.w - (SIDE_BOX.0 - PAD)).abs() < 0.01 && y + g.h < SIDE_BOX.1);
+        assert_eq!((g.max_scroll(6), g.max_scroll(7), g.max_scroll(9)), (0, 1, 2));
+    }
+
+    #[test]
+    fn clip_card_count_follows_the_setting() {
+        for n in 2..=8 {
+            let top = ClipGrid::new(CLIP_BOX.0, CLIP_BOX.1, true, n);
+            assert_eq!((top.per, top.lines), (1, n));
+            assert!((top.pos(n - 1, 0.0).0 + top.w - (CLIP_BOX.0 - PAD)).abs() < 0.01);
+            let side = ClipGrid::new(SIDE_BOX.0, SIDE_BOX.1, false, n);
+            assert_eq!((side.per, side.lines), (2, n.div_ceil(2)));
+            assert!(side.pos(n - 1, 0.0).1 + side.h < SIDE_BOX.1);
+            // Room for the pin and delete buttons, and for a preview over the footer.
+            for g in [top, side] {
+                assert!(g.buttons(0.0, 0.0)[0].0 > 0.0 && g.h > 2.0 * CLIP_FOOT, "{n} cards");
+            }
+        }
+    }
+
+    #[test]
+    fn clip_cards_hit_where_they_are_drawn() {
+        for (bw, bh, across) in [(CLIP_BOX.0, CLIP_BOX.1, true), (SIDE_BOX.0, SIDE_BOX.1, false)] {
+            let g = ClipGrid::new(bw, bh, across, 5);
+            for scroll in [0, 2] {
+                for i in scroll * g.per..(scroll + g.lines) * g.per {
+                    let (x, y) = g.pos(i, scroll as f32);
+                    assert_eq!(g.at(x + 1.0, y + 1.0, scroll as f32), Some(i));
+                    for (bx, by) in g.buttons(x, y) {
+                        assert_eq!(g.at(bx + CLIP_BTN, by + CLIP_BTN, scroll as f32), Some(i));
+                    }
+                }
+            }
+            assert_eq!(g.at(PAD + g.w + CLIP_GAP / 2.0, LIST_Y + 1.0, 0.0), None, "gap");
+            assert_eq!(g.at(PAD - 1.0, LIST_Y + 1.0, 1.0), None, "left of the grid");
+            // Between two lines: the first and the last visible card are both cut in half.
+            let last = g.lines * g.per;
+            let (x, y) = g.pos(last, 0.5);
+            assert_eq!(g.at(x + 1.0, y + 1.0, 0.5), Some(last));
+            assert_eq!(g.at(PAD + 1.0, LIST_Y + 1.0, 0.5), Some(0));
+            let (x, y) = (x + g.w - 1.0, y + g.h - 1.0);
+            assert_eq!(g.at(x, y, 0.5), None, "outside the visible part");
+        }
+    }
+
+    #[test]
+    fn clip_scroll_glides_the_same_at_any_frame_rate() {
+        let run = |fps: usize| {
+            let (mut p, mut v) = (0.0, 0.0);
+            for _ in 0..fps / 5 {
+                let was = p;
+                (p, v) = glide(p, v, 2.0, 1.0 / fps as f32);
+                assert!(p > was && p < 2.0, "moves on, no overshoot");
+            }
+            p
+        };
+        assert!((run(60) - run(240)).abs() < 0.001 && run(60) > 1.7);
+        // A long pause lands on the target.
+        assert!((glide(0.0, 0.0, 2.0, 5.0).0 - 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn picker_parts_are_hit_where_they_are_drawn() {
+        let mid = |(x, y, w, h): (f32, f32, f32, f32)| (x + w / 2.0, y + h / 2.0);
+        for (part, r) in [(TintPart::Field, TINT_FIELD), (TintPart::Hue, TINT_HUE), (TintPart::Reset, TINT_RESET)] {
+            let (x, y) = mid(r);
+            assert_eq!(tint_part(x, y), part);
+            assert!(r.0 + r.2 <= TINT_BOX.0 && r.1 + r.3 <= TINT_BOX.1);
+        }
+        assert_eq!(tint_part(20.0, TINT_BOX.1 - 4.0), TintPart::Pad);
+    }
+
+    #[test]
+    fn picker_reaches_every_colour() {
+        let (fx, fy, fw, fh) = TINT_FIELD;
+        let (hx, _, hw, _) = TINT_HUE;
+        // Handle position -> the same colour again, at the corners and in between.
+        for want in [(108.0, 0.92, 1.0), (0.0, 0.0, 1.0), (300.0, 1.0, 0.0), (210.0, 0.4, 0.6)] {
+            let got = tint_pick(TintPart::Hue, hx + hw * want.0 / 360.0, 0.0, (0.0, 1.0, 1.0));
+            let got = tint_pick(TintPart::Field, fx + fw * want.1, fy + fh * (1.0 - want.2), got);
+            assert!((got.0 - want.0).abs() < 0.1 && (got.1 - want.1).abs() < 0.001 && (got.2 - want.2).abs() < 0.001, "{got:?}");
+        }
+        // Dragging past the edges stays in range.
+        assert_eq!(tint_pick(TintPart::Field, -50.0, 900.0, (10.0, 0.5, 0.5)), (10.0, 0.0, 0.0));
+        assert_eq!(tint_pick(TintPart::Hue, 900.0, 0.0, (10.0, 0.5, 0.5)), (360.0, 0.5, 0.5));
+        // A hue picked on a plain white slider shows at once.
+        assert_eq!(tint_pick(TintPart::Hue, hx, 0.0, (0.0, 0.0, 1.0)), (0.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn glyphs_stay_readable_on_any_colour() {
+        for bg in [(0.05, 0.05, 0.07), (0.98, 0.98, 0.99)] {
+            for a in [FILL_A, FILL_MUTED_A] {
+                for i in 0..360 * 36 {
+                    let (h, s, v) = ((i / 36) as f32, (i % 6) as f32 / 5.0, (i / 6 % 6) as f32 / 5.0);
+                    let fill = <(f32, f32, f32)>::from(crate::theme::hsv(h, s, v));
+                    let on = |f: f32, u: f32| f * a + u * (1.0 - a);
+                    let seen = (on(fill.0, bg.0), on(fill.1, bg.1), on(fill.2, bg.2));
+                    let got = contrast(seen, ink_for(fill, bg, a));
+                    assert!(got >= 4.3, "{fill:?} at {a}: {got}");
+                }
+            }
+        }
+        assert_eq!(ink_for(parse_rgb("#39ff14"), (0.05, 0.05, 0.07), FILL_A), INK_DARK);
+        assert_eq!(ink_for(parse_rgb("#5b1fc4"), (0.05, 0.05, 0.07), FILL_A), INK_LIGHT);
+    }
+
+    #[test]
+    fn muted_dot_is_darker() {
+        let on = parse_rgb("#6fd39a");
+        let off = dot_rgb(on, true);
+        assert_eq!(dot_rgb(on, false), on);
+        assert!(off.0 < on.0 * 0.5 && off.1 < on.1 * 0.5 && off.2 < on.2 * 0.5);
+    }
+
+    #[test]
+    fn previews_fill_unless_too_much_is_cut() {
+        assert_eq!(preview_scale(1920.0, 1080.0, 184.0, 126.0), 126.0 / 1080.0); // screenshot: fills
+        assert_eq!(preview_scale(400.0, 2000.0, 184.0, 126.0), 126.0 / 2000.0); // tall page: whole
+    }
+
+    #[test]
+    fn card_text_keeps_lines_and_drops_blanks() {
+        let mut e = clip::Entry { t: 0, files: false, s: "  one\r\n\r\n\ttwo\tx  ".into(), size: 0, pin: false, img: false };
+        assert_eq!(card_text(&e), "one\ntwo x");
+        assert_eq!(card_kind(&e), "Text");
+        e = clip::Entry { files: true, size: 2048, s: "C:\\a".into(), ..e };
+        assert_eq!(card_kind(&e), "File \u{00B7} 2 KB");
+    }
+
+    #[test]
+    fn list_fill_keeps_the_text_readable() {
+        let (white, black) = ((1.0, 1.0, 1.0), (0.05, 0.05, 0.05));
+        assert_eq!(list_rgb((0.1, 0.1, 0.2), white), (0.1, 0.1, 0.2));
+        assert!(list_rgb(white, white).0 < 0.2); // the "clear" tint is white under white text
+        assert!(list_rgb(black, black).0 > 0.9);
+    }
+}
+
+#[cfg(test)]
 mod profile_tests {
     use super::*;
 
     fn items() -> Items {
-        Items { launch: Vec::new(), profiles: vec![Profile { name: "Main".into(), apps: Vec::new() }], sel: 0, mix_pins: Vec::new(), notes: Vec::new(), sys_hide: Vec::new() }
+        Items { launch: Vec::new(), profiles: vec![Profile { name: "Main".into(), apps: Vec::new() }], sel: 0, mix_pins: Vec::new(), mix_colors: Default::default(), notes: Vec::new(), sys_hide: Vec::new() }
     }
 
     #[test]
@@ -4430,12 +5735,68 @@ mod profile_tests {
 
     #[test]
     fn sys_chips_fit_and_do_not_overlap() {
-        let cw = 598.0 - 2.0 * PAD;
+        let cw = SYS_BOX.0 - 2.0 * PAD;
         let lay = sys_chip_layout(cw);
         assert_eq!(lay.len(), SYS_ITEMS.len());
-        assert!(lay.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0));
-        let last = lay.last().unwrap();
-        assert!(lay[0].0 >= 0.0 && last.0 + last.1 <= cw);
+        assert!(lay.iter().all(|c| c.1 == 0), "one line on the top edge");
+        for cw in [cw, SIDE_BOX.0 - 2.0 * PAD] {
+            let lay = sys_chip_layout(cw);
+            assert!(lay.windows(2).all(|p| p[1].1 > p[0].1 || p[0].0 + p[0].2 <= p[1].0));
+            assert!(lay.iter().all(|c| c.0 >= 0.0 && c.0 + c.2 <= cw + 0.01));
+        }
+    }
+
+    #[test]
+    fn slider_colours_survive_a_restart() {
+        let mut it = Items::default();
+        it.set_tint("spotify", Some("#6fd39a"));
+        it.set_tint("@master", Some("#f2b233"));
+        it.set_tint("@master", None);
+        let back: Items = toml::from_str(&toml::to_string(&it).unwrap()).unwrap();
+        assert_eq!(back.mix_colors.get("spotify").map(String::as_str), Some("#6fd39a"));
+        assert_eq!(back.mix_colors.len(), 1);
+        // Files from before the setting have no colours.
+        assert!(toml::from_str::<Items>("mix_pins = []\n").unwrap().mix_colors.is_empty());
+    }
+
+    #[test]
+    fn sys_cards_sit_side_by_side() {
+        let six = sys_cards(6, 3, 26.0, 56.0, 548.0, 222.0);
+        assert!(six[..3].iter().all(|c| c.1 == six[0].1) && six[3].1 > six[0].1 + six[0].3);
+        assert!((six[2].0 + six[2].2 - 574.0).abs() < 0.01 && (six[5].1 + six[5].3 - 278.0).abs() < 0.01);
+        // A short last row fills the width; none is fine.
+        let five = sys_cards(5, 3, 0.0, 0.0, 300.0, 200.0);
+        assert!((five[4].0 + five[4].2 - 300.0).abs() < 0.01 && five[4].2 > five[0].2);
+        assert!(sys_cards(0, 3, 0.0, 0.0, 300.0, 200.0).is_empty());
+    }
+
+    #[test]
+    fn up_to_four_sys_cards_share_one_row() {
+        for n in 1..=4 {
+            let row = sys_cards(n, sys_cols(n, true), 26.0, 56.0, 548.0, 158.0);
+            assert!(row.iter().all(|c| c.1 == 56.0 && c.3 == 158.0), "{n} cards");
+        }
+        let five = sys_cards(5, sys_cols(5, true), 26.0, 56.0, 548.0, 260.0);
+        assert!(five[4].1 > five[0].1);
+        // The side docks are too narrow for more than a pair.
+        assert_eq!(sys_cols(4, false), 2);
+    }
+
+    #[test]
+    fn screenshots_are_not_apps() {
+        assert!(is_app(r"C:\Apps\Discord.EXE") && is_app(r"C:\Desk\Brave.lnk"));
+        assert!(!is_app(r"C:\Pics\Screenshot 1.png") && !is_app(r"C:\Apps") && !is_app(""));
+    }
+
+    #[test]
+    fn sys_graph_stays_inside_the_card() {
+        let (w, h, gh, r) = (174.0, 105.0, 57.0, 15.0);
+        for vals in [vec![0.0; 32], vec![1.0; 32], vec![0.4], vec![2.0, -1.0, 0.5]] {
+            let g = sys_graph(&vals, w, h, gh, r);
+            assert!(g.iter().all(|p| p.0 >= 0.0 && p.0 <= w && p.1 >= h - gh && p.1 <= p.2 && p.2 <= h), "{vals:?}");
+            assert!((g[0].2 - (h - r)).abs() < 0.01 && g.last().unwrap().0 == w);
+        }
+        assert!(sys_graph(&[], w, h, gh, r).is_empty());
     }
 
     fn paths(v: &[&str]) -> Vec<String> {

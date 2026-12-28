@@ -163,6 +163,9 @@ impl Action {
     }
 }
 
+/// How many secondary actions an item shows (and Tab steps through).
+pub const MAX_SECONDARY: usize = 4;
+
 #[derive(Debug, Clone)]
 pub struct Item {
     pub title: String,
@@ -219,6 +222,35 @@ impl Item {
         self
     }
 
+    /// The preview pane's actions: the primary one, then up to `MAX_SECONDARY` others.
+    pub fn actions(&self) -> impl Iterator<Item = &Action> {
+        std::iter::once(&self.primary).chain(self.secondary.iter().take(MAX_SECONDARY))
+    }
+
+    /// What an action is called for this item. Copying a file or app copies its path.
+    pub fn action_label(&self, action: &Action) -> &'static str {
+        match action {
+            Action::Copy(_) if matches!(self.kind, Kind::App | Kind::Folder | Kind::File) => "Copy path",
+            a => a.label(),
+        }
+    }
+
+    /// The line under the name in the preview pane. The list leaves paths out, so the folder
+    /// is shown here, and what kind of thing it is when there is nothing better to say.
+    pub fn detail(&self) -> String {
+        if !self.subtitle.is_empty() {
+            return self.subtitle.clone();
+        }
+        let folder = self.secondary.iter().find_map(|a| match a {
+            Action::ShowInFolder(p) => std::path::Path::new(p).parent(),
+            _ => None,
+        });
+        match folder {
+            Some(dir) if matches!(self.kind, Kind::Folder | Kind::File) && !dir.as_os_str().is_empty() => dir.display().to_string(),
+            _ => self.kind.tag().to_string(),
+        }
+    }
+
     /// The secondary action bound to a shortcut, if this item has one.
     pub fn find(&self, pred: impl Fn(&Action) -> bool) -> Option<&Action> {
         self.secondary.iter().find(|a| pred(a))
@@ -251,4 +283,25 @@ pub fn file_actions(item: Item, path: &str, is_dir: bool, runnable: bool) -> Ite
         item = item.with(Action::Terminal(dir));
     }
     item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_shows_the_folder_only_for_files() {
+        let file = file_actions(Item::new(Kind::File, "a.txt", "", Action::open(r"D:\Notes\a.txt")), r"D:\Notes\a.txt", false, false);
+        assert_eq!(file.detail(), r"D:\Notes");
+        let app = file_actions(Item::new(Kind::App, "Notepad", "", Action::open(r"C:\Windows\notepad.exe")), r"C:\Windows\notepad.exe", false, true);
+        assert_eq!(app.detail(), "App");
+        assert_eq!(Item::new(Kind::Web, "Search", "Opens in your browser", Action::open("x")).detail(), "Opens in your browser");
+    }
+
+    #[test]
+    fn copy_is_named_after_what_it_copies() {
+        let copy = Action::Copy("4".into());
+        assert_eq!(Item::new(Kind::Calculator, "4", "", copy.clone()).action_label(&copy), "Copy");
+        assert_eq!(Item::new(Kind::File, "a", "", copy.clone()).action_label(&copy), "Copy path");
+    }
 }

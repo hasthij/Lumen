@@ -100,20 +100,23 @@ fn main() {
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--settings-snapshot") {
-        let page = match args.get(i + 1).map(String::as_str) {
-            Some("clock") | Some("skins") => settings::Page::Skins,
-            Some("appearance") => settings::Page::Appearance,
-            Some("island") => settings::Page::Island,
-            Some("macnotif") | Some("notifications") => settings::Page::MacNotif,
-            Some("taskbar") => settings::Page::Taskbar,
-            Some("launcher") => settings::Page::Launcher,
-            Some("about") => settings::Page::About,
+        // "island" or "island:2" for its third tab.
+        let (name, tab) = args.get(i + 1).map_or(("", ""), |a| a.split_once(':').unwrap_or((a, "")));
+        let page = match name {
+            "clock" | "skins" => settings::Page::Skins,
+            "appearance" => settings::Page::Appearance,
+            "island" => settings::Page::Island,
+            "macnotif" | "notifications" => settings::Page::MacNotif,
+            "taskbar" => settings::Page::Taskbar,
+            "launcher" => settings::Page::Launcher,
+            "about" => settings::Page::About,
             _ => settings::Page::General,
         };
         let out = args.get(i + 2).cloned().unwrap_or_else(|| "settings.bmp".into());
         let cfg = config::Config::load();
         let status = settings::Status {
             hotkey_ok: true,
+            mic_hotkey_ok: [true; 3],
             skins_running: 1,
             skin_notes: vec![(r"Summit\Time\Time.ini".to_string(), String::new())],
             memory_mb: 12.3,
@@ -124,7 +127,7 @@ fn main() {
             moving_skins: Vec::new(),
             skins_dir: rainmeter::Install::locate().skins.map(|p| p.display().to_string()).unwrap_or_default(),
         };
-        std::process::exit(match settings::snapshot(&cfg, status, page) {
+        std::process::exit(match settings::snapshot(&cfg, status, page, tab.parse().unwrap_or(0)) {
             Some((w, h, px)) => write_bmp(&out, w, h, &px),
             None => 2,
         });

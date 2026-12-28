@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::clock::Clock;
 use crate::config::ClockConfig;
 use crate::config::Config;
-use crate::island::Island;
+use crate::island::{Island, MicKey};
 use crate::launcher::Launcher;
 use crate::macnotif::{MacNotif, Notice};
 use crate::settings::{Change, Settings, Status};
@@ -125,7 +125,10 @@ const TIMER_TASKBAR_ATTACH: usize = 5;
 const TIMER_DESKTOP: usize = 7;
 /// Explorer reorders its desktop windows shortly after it takes the foreground.
 const DESKTOP_SETTLE_MS: u32 = 250;
+const TIMER_MIC_RETRY: usize = 8;
 const HOTKEY_LAUNCHER: i32 = 1;
+/// Mic shortcuts, in the order of `mic_hotkeys()`.
+const MIC_HOTKEYS: [(i32, MicKey); 3] = [(2, MicKey::Mute), (3, MicKey::Up), (4, MicKey::Down)];
 
 const CMD_CLOCK: usize = 100;
 const CMD_RELOAD: usize = 101;
@@ -162,6 +165,8 @@ grid_overlay: Option<crate::gridview::GridOverlay>,
     /// Why the taskbar module last stopped on its own, shown in settings.
     taskbar_note: String,
     hotkey_ok: bool,
+    /// Per mic shortcut: false when another app holds it.
+    mic_hotkey_ok: [bool; 3],
     taskbar_created: u32,
     icon: HICON,
 }
@@ -177,7 +182,7 @@ pub fn run(open_settings: bool) -> Result<()> {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     };
     let cfg = Config::load();
-    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, taskbar_created, icon: crate::icon::create() };
+    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, mic_hotkey_ok: [true; 3], taskbar_created, icon: crate::icon::create() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|app| {
         app.add_tray();
@@ -257,12 +262,14 @@ impl App {
             (true, false) => match Island::create(&self.cfg.island) {
                 Ok(i) => {
                     self.island = Some(i);
+                    self.register_mic_hotkeys();
                     crate::info!("island module on");
                 }
                 Err(e) => crate::error!("island module failed to start: {e}"),
             },
             (false, true) => {
                 self.island = None;
+                self.register_mic_hotkeys();
                 crate::info!("island module off");
             }
             _ => {}
@@ -285,6 +292,7 @@ impl App {
             (true, false) => match Launcher::create(&self.cfg.launcher, &self.cfg.appearance) {
                 Ok(l) => {
                     self.launcher = Some(l);
+                    self.register_mic_hotkeys(); // gives up a combination the launcher uses
                     self.register_hotkey();
                     crate::info!("launcher module on");
                 }
@@ -297,6 +305,7 @@ impl App {
                 }
                 self.hotkey_ok = false;
                 self.launcher = None;
+                self.register_mic_hotkeys();
                 crate::info!("launcher module off");
             }
             _ => {}
@@ -400,6 +409,7 @@ impl App {
     pub fn status(&self) -> Status {
         Status {
             hotkey_ok: self.hotkey_ok,
+            mic_hotkey_ok: self.mic_hotkey_ok,
             skins_running: self.skins.iter().filter(|c| c.has_skin()).count(),
             skin_notes: self
                 .skins
@@ -441,11 +451,15 @@ impl App {
     /// slider is being dragged (live preview) and true when it is released.
     fn apply_config(&mut self, cfg: Config, save: bool) {
         let hotkey_changed = cfg.launcher.hotkey != self.cfg.launcher.hotkey;
+        let mic_changed = cfg.island.mic_controls != self.cfg.island.mic_controls || mic_hotkeys(&cfg.island) != mic_hotkeys(&self.cfg.island);
         self.cfg = cfg;
         if save {
             self.cfg.save();
         }
         self.apply_modules();
+        if mic_changed {
+            self.register_mic_hotkeys();
+        }
         if let Some(l) = self.launcher.as_mut() {
             l.set_config(&self.cfg.launcher, &self.cfg.appearance);
         }
@@ -547,8 +561,10 @@ impl App {
                 Change::RecordingHotkey(true) => unsafe {
                     let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHER);
                     let _ = KillTimer(self.hwnd, TIMER_HOTKEY_RETRY);
+                    self.release_mic_hotkeys();
                 },
                 Change::RecordingHotkey(false) => {
+                    self.register_mic_hotkeys();
                     if self.launcher.is_some() {
                         self.register_hotkey();
                     }
@@ -587,6 +603,53 @@ impl App {
                     self.hotkey_ok = false;
                     SetTimer(self.hwnd, TIMER_HOTKEY_RETRY, 15_000, None);
                 }
+            }
+        }
+    }
+
+    fn release_mic_hotkeys(&self) {
+        unsafe {
+            for (id, _) in MIC_HOTKEYS {
+                let _ = UnregisterHotKey(self.hwnd, id); // fails only when it was not registered
+            }
+            let _ = KillTimer(self.hwnd, TIMER_MIC_RETRY);
+        }
+    }
+
+    /// Registers the mic shortcuts while the island and its mic controls are on. Taken ones are
+    /// retried every 15 s, like the launcher's.
+    fn register_mic_hotkeys(&mut self) {
+        self.release_mic_hotkeys();
+        let was = std::mem::replace(&mut self.mic_hotkey_ok, [true; 3]);
+        if self.island.is_none() || !self.cfg.island.mic_controls {
+            return;
+        }
+        for (i, (id, key)) in MIC_HOTKEYS.into_iter().enumerate() {
+            let combo = mic_hotkeys(&self.cfg.island)[i];
+            if combo.is_empty() {
+                continue;
+            }
+            let Some((mods, vk)) = parse_hotkey(combo) else {
+                crate::error!("invalid mic shortcut '{combo}'");
+                self.mic_hotkey_ok[i] = false;
+                continue;
+            };
+            // The launcher keeps its own combination.
+            if self.cfg.modules.launcher && same_hotkey(combo, &self.cfg.launcher.hotkey) {
+                if was[i] {
+                    crate::warn!("mic shortcut {combo} is the launcher's shortcut; not registered");
+                }
+                self.mic_hotkey_ok[i] = false;
+                continue;
+            }
+            // Holding a volume shortcut keeps moving the level; mute must flip once per press.
+            let mods = if key == MicKey::Mute { mods | MOD_NOREPEAT } else { mods };
+            if let Err(e) = unsafe { RegisterHotKey(self.hwnd, id, mods, vk) } {
+                if was[i] {
+                    crate::warn!("mic shortcut {combo} is taken ({e}); will keep retrying");
+                }
+                self.mic_hotkey_ok[i] = false;
+                unsafe { SetTimer(self.hwnd, TIMER_MIC_RETRY, 15_000, None) };
             }
         }
     }
@@ -737,6 +800,12 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_HOTKEY => {
+                if let Some((_, key)) = MIC_HOTKEYS.into_iter().find(|(id, _)| *id == wp.0 as i32) {
+                    if let Some(i) = self.island.as_mut() {
+                        i.mic_key(key);
+                    }
+                    return Some(LRESULT(0));
+                }
                 crate::info!("shortcut pressed");
                 if wp.0 as i32 == HOTKEY_LAUNCHER {
                     if let Some(l) = self.launcher.as_mut() {
@@ -870,6 +939,7 @@ impl App {
                             self.register_hotkey();
                         }
                     }
+                    TIMER_MIC_RETRY => self.register_mic_hotkeys(),
                     TIMER_TRIM => unsafe {
                         let _ = KillTimer(self.hwnd, TIMER_TRIM);
                         trim_working_set();
@@ -970,14 +1040,22 @@ fn copy_wide(dst: &mut [u16], s: &str) {
     }
 }
 
+/// Memory only Lumen uses, the figure Task Manager shows. The full working set also counts Windows' own
+/// DLL pages shared with every other app, so it is only the fallback for Windows before 22H2.
 fn memory_mb() -> f32 {
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
     use windows::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    unsafe {
-        let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb);
-    }
-    c.WorkingSetSize as f32 / (1024.0 * 1024.0)
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2::default();
+    let p = &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS;
+    let bytes = unsafe {
+        if GetProcessMemoryInfo(GetCurrentProcess(), p, std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32).is_ok() {
+            c.PrivateWorkingSetSize
+        } else {
+            let _ = GetProcessMemoryInfo(GetCurrentProcess(), p, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
+            c.WorkingSetSize
+        }
+    };
+    bytes as f32 / (1024.0 * 1024.0)
 }
 
 /// Working set Lumen keeps resident. Emptying it (or Windows trimming it under memory pressure)
@@ -1009,6 +1087,16 @@ impl GetLastErrorOnce {
     }
 }
 
+/// Mute, volume up, volume down.
+fn mic_hotkeys(c: &crate::config::IslandConfig) -> [&str; 3] {
+    [&c.mic_mute_hotkey, &c.mic_up_hotkey, &c.mic_down_hotkey]
+}
+
+/// Whether two shortcuts are the same keys, whatever their order or spelling.
+fn same_hotkey(a: &str, b: &str) -> bool {
+    parse_hotkey(a).is_some_and(|k| parse_hotkey(b) == Some(k))
+}
+
 /// "Alt+Space", "Win+Alt+Space", "Ctrl+Shift+K", "Alt+F1" → (modifiers, virtual key).
 pub fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     let mut mods = HOT_KEY_MODIFIERS(0);
@@ -1022,6 +1110,12 @@ pub fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             "space" => key = Some(VK_SPACE.0 as u32),
             "enter" => key = Some(VK_RETURN.0 as u32),
             "tab" => key = Some(VK_TAB.0 as u32),
+            "up" => key = Some(VK_UP.0 as u32),
+            "down" => key = Some(VK_DOWN.0 as u32),
+            "left" => key = Some(VK_LEFT.0 as u32),
+            "right" => key = Some(VK_RIGHT.0 as u32),
+            "pageup" => key = Some(VK_PRIOR.0 as u32),
+            "pagedown" => key = Some(VK_NEXT.0 as u32),
             p if p.len() == 1 && p.chars().all(|c| c.is_ascii_alphanumeric()) => key = Some(p.to_ascii_uppercase().as_bytes()[0] as u32),
             p if p.starts_with('f') && p[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) => {
                 key = Some(VK_F1.0 as u32 + p[1..].parse::<u32>().ok()? - 1)
@@ -1043,6 +1137,19 @@ fn toggle_desktop() {
 }
 
 #[cfg(test)]
+mod hotkey_tests {
+    use super::same_hotkey;
+
+    #[test]
+    fn same_hotkey_compares_keys_not_text() {
+        assert!(same_hotkey("Ctrl+Alt+M", "alt + ctrl + m"));
+        assert!(!same_hotkey("Ctrl+Alt+M", "Ctrl+M"));
+        assert!(!same_hotkey("", ""));
+        assert!(!same_hotkey("nonsense", "nonsense"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use windows::Win32::System::Memory::{GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MIN_ENABLE};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -1054,6 +1161,16 @@ mod tests {
         unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags).unwrap() };
         assert!(min >= super::PINNED_WS_MIN, "minimum working set not raised: {min}");
         assert!(flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE.0 != 0, "minimum is not hard, Windows can still trim it");
+    }
+
+    #[test]
+    fn memory_figure_follows_lumens_own_memory() {
+        let before = super::memory_mb();
+        assert!(before > 0.0);
+        let block = std::hint::black_box(vec![1u8; 64 << 20]);
+        let grown = super::memory_mb() - before;
+        assert!((48.0..96.0).contains(&grown), "64 MB of own memory showed as {grown} MB");
+        drop(block);
     }
 
     #[test]

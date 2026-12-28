@@ -49,6 +49,11 @@ pub fn key_for(target: &str) -> String {
     }
 }
 
+/// The same icon is kept once per size: small for the list, large for the preview.
+pub fn sized_key(target: &str, px: i32) -> String {
+    format!("{px}|{}", key_for(target))
+}
+
 impl IconLoader {
     pub fn start(notify: HWND, msg: u32) -> Self {
         let (tx, rx) = channel::<(String, String, i32)>();
@@ -75,7 +80,7 @@ impl IconLoader {
 
     /// The icon if it is loaded; otherwise queues it and returns None for now.
     pub fn get(&mut self, target: &str, px: i32) -> Option<Arc<Pixels>> {
-        let key = key_for(target);
+        let key = sized_key(target, px);
         if let Some(p) = self.cache.get(&key) {
             return p.clone();
         }

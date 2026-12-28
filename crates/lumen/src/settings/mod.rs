@@ -20,11 +20,20 @@ use canvas::{rgba, white, Align, Canvas, Color, Font, Rect};
 
 const W: f32 = 960.0;
 const H: f32 = 680.0;
-const SIDEBAR: f32 = 240.0;
+const SIDEBAR: f32 = 208.0;
 const CONTENT_X: f32 = SIDEBAR + 28.0;
 const CONTENT_W: f32 = W - CONTENT_X - 32.0;
+/// Title and subtitle; pages with tabs add `TABS_H` below.
 const HEADER_H: f32 = 96.0;
+const TABS_H: f32 = 48.0;
+const CARD_RADIUS: f32 = 15.0;
+const CONTROL_RADIUS: f32 = 11.0;
+/// Height of a one-line card, and the distance to the next one.
+const CARD_H: f32 = 68.0;
+const CARD_STEP: f32 = 74.0;
 const RIGHT: f32 = CONTENT_X + CONTENT_W - 18.0;
+/// Index of "Skin options" in the Skins page's tabs.
+const SKIN_OPTIONS_TAB: usize = 1;
 const TIMER_CARET: usize = 1;
 const TIMER_STATUS: usize = 2;
 const TIMER_ANIM: usize = 3;
@@ -53,12 +62,28 @@ const PAGES: &[(Page, &str, char)] = &[
     (Page::About, "About", '\u{E946}'),
 ];
 
+impl Page {
+    /// The horizontal tabs under the page title; empty when the page is a single list.
+    fn tabs(self) -> &'static [&'static str] {
+        match self {
+            Page::General => &["Modules", "Startup", "Troubleshooting"],
+            Page::Appearance => &["Theme", "Backdrop"],
+            Page::Skins => &["Library", "Skin options", "Behaviour"],
+            Page::Launcher => &["General", "Look", "Web search", "Plugins"],
+            Page::Island => &["General", "Clipboard", "Sound", "Tabs", "Look", "Glass", "Motion"],
+            Page::MacNotif => &["General", "Position", "Cards", "Glass", "Test"],
+            Page::Taskbar => &["General", "Looks"],
+            Page::About => &[],
+        }
+    }
+}
+
 /// The four taskbar situations, in the order shown.
 const SITUATIONS: &[(Sit, &str, &str)] = &[
     (Sit::Desktop, "On the desktop", "No window is maximized"),
     (Sit::Maximized, "Window maximized", "A window fills the screen"),
-    (Sit::Start, "Start or Search open", ""),
-    (Sit::TaskView, "Task View open", ""),
+    (Sit::Start, "Start or Search open", "The Start menu or Search is showing"),
+    (Sit::TaskView, "Task View open", "All windows and desktops are showing"),
 ];
 
 const MODES: &[(&str, &str)] = &[("clear", "Clear"), ("tinted", "Tinted"), ("blur", "Blur"), ("normal", "Normal")];
@@ -88,6 +113,7 @@ enum Slider {
     IslandOpacity,
     IslandNudgeMs,
     IslandHistory,
+    IslandCards,
     IslandBlur,
     IslandSat,
     IslandEdge,
@@ -114,10 +140,13 @@ enum Slider {
 #[derive(Clone, PartialEq, Debug)]
 enum Hit {
     Nav(Page),
+    /// A tab of the current page.
+    Tab(usize),
     Autostart,
     Module(&'static str),
     Fullscreen,
-    Hotkey,
+    /// Shortcut field: "launcher", "mic_mute", "mic_up" or "mic_down".
+    Hotkey(&'static str),
     MaxMinus,
     MaxPlus,
     PluginEnabled(String),
@@ -186,7 +215,7 @@ pub enum Change {
     Preview(Box<Config>),
     Autostart(bool),
     ReloadSkin,
-    /// Pause the global hotkey while the user records a new one.
+    /// Pause the global hotkeys while the user records a new one.
     RecordingHotkey(bool),
     /// Start or stop dragging one skin on the desktop; other skins are unaffected.
     MoveSkin(String, bool),
@@ -202,6 +231,8 @@ pub enum Change {
 #[derive(Default, Clone)]
 pub struct Status {
     pub hotkey_ok: bool,
+    /// Mic mute, volume up, volume down.
+    pub mic_hotkey_ok: [bool; 3],
     /// How many skin windows are running.
     pub skins_running: usize,
     /// Per running skin: its path and a note about what Lumen can't draw yet (empty = all good).
@@ -221,6 +252,8 @@ pub struct Settings {
     hwnd: HWND,
     canvas: Canvas,
     page: Page,
+    /// The open tab of each page, indexed by `Page`; kept while the window is open.
+    tabs: [usize; PAGES.len()],
     cfg: Config,
     status: Status,
     regions: Vec<(Rect, Hit)>,
@@ -228,7 +261,8 @@ pub struct Settings {
     editing: Option<String>,
     editor: Editor,
     caret_on: bool,
-    recording: bool,
+    /// The shortcut field waiting for a key combination.
+    recording: Option<&'static str>,
     dragging: Option<(Slider, Rect)>,
     scroll: f32,
     scroll_target: f32,
@@ -284,6 +318,7 @@ impl Settings {
             hwnd,
             canvas: Canvas::new().expect("Direct2D is part of Windows"),
             page: Page::General,
+            tabs: [0; PAGES.len()],
             cfg: cfg.clone(),
             status,
             regions: Vec::new(),
@@ -291,7 +326,7 @@ impl Settings {
             editing: None,
             editor: Editor::default(),
             caret_on: true,
-            recording: false,
+            recording: None,
             dragging: None,
             scroll: 0.0,
             scroll_target: 0.0,
@@ -456,6 +491,7 @@ impl Settings {
             Slider::IslandHue => self.cfg.island.accent_hue / 360.0,
             Slider::IslandNudgeMs => (self.cfg.island.nudge_ms as f32 - 300.0) / 2700.0,
             Slider::IslandHistory => (self.cfg.island.history_days as f32 - 1.0) / 29.0,
+            Slider::IslandCards => (self.cfg.island.clip_cards as f32 - 2.0) / 6.0,
             Slider::ClockHue => hsv_of(&self.sel().color, [1.0; 3]).0 / 360.0,
             Slider::ClockSat => hsv_of(&self.sel().color, [1.0; 3]).1,
             Slider::MnMax => (self.cfg.macnotif.max_shown as f32 - 1.0) / 7.0,
@@ -515,6 +551,7 @@ impl Settings {
             }
             Slider::IslandNudgeMs => self.cfg.island.nudge_ms = (((300.0 + t * 2700.0) / 100.0).round() * 100.0) as u32,
             Slider::IslandHistory => self.cfg.island.history_days = (1.0 + t * 29.0).round() as u32,
+            Slider::IslandCards => self.cfg.island.clip_cards = (2.0 + t * 6.0).round() as u32,
             Slider::ClockHue | Slider::ClockSat => {
                 let (h, sat, _) = hsv_of(&self.sel().color, [1.0; 3]);
                 let (h, sat) = if s == Slider::ClockHue { (t * 360.0, sat.max(0.35)) } else { (h, t) };
@@ -553,6 +590,7 @@ impl Settings {
             Slider::IslandOpacity => format!("{}%", (self.cfg.island.opacity * 100.0).round()),
             Slider::IslandNudgeMs => format!("{} ms", self.cfg.island.nudge_ms),
             Slider::IslandHistory => format!("{} d", self.cfg.island.history_days),
+            Slider::IslandCards => self.cfg.island.clip_cards.to_string(),
             Slider::IslandBlur => format!("{} px", self.cfg.island.blur),
             Slider::IslandSat => format!("{}%", self.cfg.island.saturation),
             Slider::IslandEdge => format!("{}%", (self.cfg.island.edge / 0.6 * 100.0).round()),
@@ -585,22 +623,36 @@ impl Settings {
 
     // ---- input ---------------------------------------------------------------------
 
+    /// Opens a page at one of its tabs, scrolled to the top.
+    fn show(&mut self, page: Page, tab: usize) {
+        if self.page != page || self.tab() != tab {
+            self.page_fade = 0.0;
+        }
+        self.page = page;
+        self.tabs[page as usize] = tab;
+        self.scroll = 0.0;
+        self.scroll_target = 0.0;
+    }
+
+    fn tab(&self) -> usize {
+        self.tabs[self.page as usize]
+    }
+
+    /// Where the scrolling content starts.
+    fn header_h(&self) -> f32 {
+        if self.page.tabs().is_empty() { HEADER_H } else { HEADER_H + TABS_H }
+    }
+
     fn click(&mut self, hit: Hit, x: f32) {
         if self.editing.is_some() && !matches!(&hit, Hit::Keyword(_)) {
             self.finish_edit(true);
         }
-        if self.recording && hit != Hit::Hotkey {
+        if self.recording.is_some_and(|id| hit != Hit::Hotkey(id)) {
             self.stop_recording();
         }
         match hit {
-            Hit::Nav(p) => {
-                if self.page != p {
-                    self.page_fade = 0.0;
-                }
-                self.page = p;
-                self.scroll = 0.0;
-                self.scroll_target = 0.0;
-            }
+            Hit::Nav(p) => self.show(p, self.tabs[p as usize]),
+            Hit::Tab(i) => self.show(self.page, i),
             Hit::Slider(s, r) => {
                 self.dragging = Some((s, r));
                 unsafe {
@@ -688,6 +740,7 @@ impl Settings {
                     "tools" => &mut c.clip_tools,
                     "images" => &mut c.clip_images,
                     "media" => &mut c.media_controls,
+                    "mic" => &mut c.mic_controls,
                     "launch" => &mut c.tab_launch,
                     "system" => &mut c.tab_system,
                     _ => &mut c.tab_shelf,
@@ -739,11 +792,11 @@ impl Settings {
                 self.cfg.launcher.ignore_in_fullscreen = !self.cfg.launcher.ignore_in_fullscreen;
                 self.commit_config();
             }
-            Hit::Hotkey => {
-                if self.recording {
+            Hit::Hotkey(id) => {
+                if self.recording == Some(id) {
                     self.stop_recording();
                 } else {
-                    self.recording = true;
+                    self.recording = Some(id);
                     self.changes.push(Change::RecordingHotkey(true));
                 }
             }
@@ -921,15 +974,32 @@ impl Settings {
     }
 
     fn stop_recording(&mut self) {
-        if self.recording {
-            self.recording = false;
+        if self.recording.take().is_some() {
             self.changes.push(Change::RecordingHotkey(false));
             self.redraw();
         }
     }
 
+    /// The config text behind a shortcut field.
+    fn hotkey_mut(&mut self, id: &str) -> &mut String {
+        match id {
+            "mic_mute" => &mut self.cfg.island.mic_mute_hotkey,
+            "mic_up" => &mut self.cfg.island.mic_up_hotkey,
+            "mic_down" => &mut self.cfg.island.mic_down_hotkey,
+            _ => &mut self.cfg.launcher.hotkey,
+        }
+    }
+
+    fn save_hotkey(&mut self, id: &str, combo: String) {
+        *self.hotkey_mut(id) = combo;
+        self.recording = None;
+        self.commit_config();
+        self.changes.push(Change::RecordingHotkey(false));
+    }
+
     /// While recording: turns the pressed combination into "Ctrl+Alt+K" style text.
     fn record_key(&mut self, vk: u16) {
+        let Some(id) = self.recording else { return };
         let key = VIRTUAL_KEY(vk);
         if matches!(key, VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_LWIN | VK_RWIN) {
             return;
@@ -951,27 +1021,20 @@ impl Settings {
         if down(VK_SHIFT) {
             parts.push("Shift".into());
         }
-        let name = match key {
-            VK_SPACE => "Space".to_string(),
-            VK_RETURN => "Enter".into(),
-            VK_TAB => "Tab".into(),
-            k if (VK_F1.0..=VK_F24.0).contains(&k.0) => format!("F{}", k.0 - VK_F1.0 + 1),
-            k if (b'A' as u16..=b'Z' as u16).contains(&k.0) || (b'0' as u16..=b'9' as u16).contains(&k.0) => (k.0 as u8 as char).to_string(),
-            _ => return,
-        };
+        if parts.is_empty() && id != "launcher" && matches!(key, VK_BACK | VK_DELETE) {
+            return self.save_hotkey(id, String::new());
+        }
+        let Some(name) = key_name(key) else { return };
         let is_f = name.starts_with('F') && name.len() > 1;
         if parts.is_empty() && !is_f {
             return; // a bare letter would hijack normal typing
         }
         parts.push(name);
-        self.cfg.launcher.hotkey = parts.join("+");
-        self.recording = false;
-        self.commit_config();
-        self.changes.push(Change::RecordingHotkey(false));
+        self.save_hotkey(id, parts.join("+"));
     }
 
     fn key_down(&mut self, vk: u16) -> bool {
-        if self.recording {
+        if self.recording.is_some() {
             self.record_key(vk);
             return true;
         }
@@ -1092,7 +1155,7 @@ impl Settings {
             }
             WM_MOUSEWHEEL => {
                 let delta = (wp.0 >> 16) as i16 as f32;
-                let max = (self.content_h - (H - HEADER_H)).max(0.0);
+                let max = (self.content_h - (H - self.header_h())).max(0.0);
                 self.scroll_target = (self.scroll_target - delta / 120.0 * 60.0).clamp(0.0, max);
                 self.redraw();
             }
@@ -1118,8 +1181,8 @@ impl Settings {
                 }
             }
             // Alt combinations while recording a shortcut must not open the window menu.
-            WM_SYSKEYDOWN if self.recording => self.record_key(wp.0 as u16),
-            WM_SYSCHAR if self.recording => {}
+            WM_SYSKEYDOWN if self.recording.is_some() => self.record_key(wp.0 as u16),
+            WM_SYSCHAR if self.recording.is_some() => {}
             WM_CHAR => {
                 let c = wp.0 as u16;
                 if self.editing.is_some() && c >= 0x20 && c != 0x7F {
@@ -1189,22 +1252,19 @@ impl Settings {
 
         let accent = self.accent();
         for (i, (page, name, glyph)) in PAGES.iter().enumerate() {
-            let r = Rect::new(12.0, 80.0 + i as f32 * 40.0, SIDEBAR - 24.0, 36.0);
+            let r = Rect::new(10.0, 76.0 + i as f32 * 38.0, SIDEBAR - 20.0, 34.0);
             let selected = self.page == *page;
             let hovered = self.hover == Some(Hit::Nav(*page));
             if selected || hovered {
-                self.canvas.fill(r, 6.0, white(if selected { 0.07 } else { 0.04 }));
+                self.canvas.fill(r, CONTROL_RADIUS, white(if selected { 0.09 } else { 0.045 }));
             }
-            if selected {
-                self.canvas.fill(Rect::new(r.x, r.y + 10.0, 3.0, 16.0), 1.5, accent);
-            }
-            self.canvas.glyph(*glyph, Rect::new(r.x + 14.0, r.y, 20.0, r.h), 15.0, white(0.9));
-            self.canvas.text(name, Rect::new(r.x + 46.0, r.y, 140.0, r.h), Font::Text, 13.5, 400, white(0.92), Align::Left);
+            self.canvas.glyph(*glyph, Rect::new(r.x + 12.0, r.y, 18.0, r.h), 15.0, if selected { accent } else { white(0.66) });
+            self.canvas.text(name, Rect::new(r.x + 41.0, r.y, r.w - 50.0, r.h), Font::Text, 13.5, if selected { 600 } else { 400 }, white(if selected { 0.96 } else { 0.66 }), Align::Left);
             self.regions.push((r, Hit::Nav(*page)));
         }
 
         let foot = format!("v{} \u{B7} {:.1} MB", env!("CARGO_PKG_VERSION"), self.status.memory_mb);
-        self.canvas.text(&foot, Rect::new(24.0, H - 44.0, SIDEBAR - 40.0, 24.0), Font::Text, 11.5, 400, white(0.45), Align::Left);
+        self.canvas.text(&foot, Rect::new(24.0, H - 44.0, SIDEBAR - 40.0, 24.0), Font::Text, 11.5, 400, white(0.55), Align::Left);
 
         let (title, subtitle) = match self.page {
             Page::General => ("General", "Startup and which modules are running"),
@@ -1219,7 +1279,11 @@ impl Settings {
         self.canvas.text(title, Rect::new(CONTENT_X, 26.0, CONTENT_W, 40.0), Font::Display, 28.0, 600, white(0.96), Align::Left);
         self.canvas.text(subtitle, Rect::new(CONTENT_X, 62.0, CONTENT_W, 20.0), Font::Text, 12.5, 400, white(0.55), Align::Left);
 
-        self.canvas.clip(Rect::new(SIDEBAR, HEADER_H, W - SIDEBAR, H - HEADER_H));
+        self.tab_row();
+        let fixed = self.regions.len();
+
+        let header = self.header_h();
+        self.canvas.clip(Rect::new(SIDEBAR, header, W - SIDEBAR, H - header));
         // Ease the scroll toward the wheel target (about 1 - e^(-dt*22) per 16 ms frame).
         let d = self.scroll_target - self.scroll;
         if d.abs() > 0.5 {
@@ -1228,7 +1292,7 @@ impl Settings {
         } else {
             self.scroll = self.scroll_target;
         }
-        let top = HEADER_H + 4.0 - self.scroll;
+        let top = header + 4.0 - self.scroll;
         let end = match self.page {
             Page::General => self.page_general(top),
             Page::Appearance => self.page_appearance(top),
@@ -1244,13 +1308,33 @@ impl Settings {
             self.page_fade = (self.page_fade + 0.14).min(1.0);
             let [tr, tg, tb] = self.theme.tint;
             let veil = (1.0 - self.page_fade) * 0.9;
-            self.canvas.fill(Rect::new(SIDEBAR, HEADER_H, W - SIDEBAR, H - HEADER_H), 0.0, rgba(tr * 0.5, tg * 0.5, tb * 0.5, veil));
+            self.canvas.fill(Rect::new(SIDEBAR, header, W - SIDEBAR, H - header), 0.0, rgba(tr * 0.5, tg * 0.5, tb * 0.5, veil));
             self.animating = true;
         }
         self.canvas.unclip();
-        self.content_h = end + self.scroll - HEADER_H + 24.0;
-        // Regions scrolled out of view must not be clickable.
-        self.regions.retain(|(r, h)| matches!(h, Hit::Nav(_)) || (r.y + r.h > HEADER_H && r.y < H));
+        self.content_h = end + self.scroll - header + 24.0;
+        // Content is clickable only where it shows: never over the tab row or the title.
+        let content = self.regions.split_off(fixed);
+        self.regions.extend(content.into_iter().filter_map(|(r, h)| {
+            let (top, bottom) = (r.y.max(header), (r.y + r.h).min(H));
+            (bottom > top).then(|| (Rect::new(r.x, top, r.w, bottom - top), h))
+        }));
+    }
+
+    /// The horizontal tabs of the current page.
+    fn tab_row(&mut self) {
+        let mut x = CONTENT_X;
+        for (i, name) in self.page.tabs().iter().enumerate() {
+            let selected = self.tab() == i;
+            let hovered = self.hover == Some(Hit::Tab(i));
+            let r = Rect::new(x, HEADER_H, self.canvas.measure(name, Font::Text, 13.5, 600) + 28.0, 34.0);
+            if selected || hovered {
+                self.canvas.fill(r, CONTROL_RADIUS, white(if selected { 0.09 } else { 0.045 }));
+            }
+            self.canvas.text(name, r, Font::Text, 13.5, if selected { 600 } else { 400 }, white(if selected { 0.96 } else { 0.66 }), Align::Center);
+            self.regions.push((r, Hit::Tab(i)));
+            x += r.w + 4.0;
+        }
     }
 
     fn section(&mut self, label: &str, y: f32) -> f32 {
@@ -1261,8 +1345,7 @@ impl Settings {
     /// A Windows-Settings-style card with an icon, title and description.
     fn card(&mut self, y: f32, h: f32, glyph: Option<(char, Option<Kind>)>, title: &str, desc: &str) -> Rect {
         let r = Rect::new(CONTENT_X, y, CONTENT_W, h);
-        self.canvas.fill(r, 6.0, white(0.05));
-        self.canvas.stroke(r, 6.0, 1.0, white(0.05));
+        self.canvas.fill(r, CARD_RADIUS, white(0.045));
         let head_h = h.min(68.0);
         let mut tx = r.x + 18.0;
         if let Some((g, kind)) = glyph {
@@ -1286,15 +1369,43 @@ impl Settings {
                 self.canvas.text(title, Rect::new(tx, y, 380.0, head_h), Font::Text, 14.0, 400, white(0.95), Align::Left);
             } else {
                 self.canvas.text(title, Rect::new(tx, y + head_h / 2.0 - 20.0, 400.0, 20.0), Font::Text, 14.0, 400, white(0.95), Align::Left);
-                self.canvas.text(desc, Rect::new(tx, y + head_h / 2.0, 420.0, 18.0), Font::Text, 12.0, 400, white(0.55), Align::Left);
+                self.canvas.text(desc, Rect::new(tx, y + head_h / 2.0, 420.0, 18.0), Font::Text, 12.0, 400, white(0.6), Align::Left);
             }
         }
         r
     }
 
+    /// A one-line card with a switch; returns the y of the next card.
+    fn toggle_card(&mut self, y: f32, glyph: char, title: &str, desc: &str, on: bool, hit: Hit) -> f32 {
+        self.card(y, CARD_H, Some((glyph, None)), title, desc);
+        self.toggle(RIGHT, y + CARD_H / 2.0, on, hit, true);
+        y + CARD_STEP
+    }
+
+    /// A one-line card with a slider and its value; returns the y of the next card.
+    fn slider_card(&mut self, y: f32, glyph: char, title: &str, desc: &str, s: Slider) -> f32 {
+        self.card(y, CARD_H, Some((glyph, None)), title, desc);
+        let rail = (s == Slider::IslandHue).then(Self::hue_rail);
+        self.slider(RIGHT - 306.0, y + CARD_H / 2.0, 240.0, s, rail.as_deref());
+        if rail.is_none() {
+            let value = self.slider_label(s);
+            self.canvas.text(&value, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
+        }
+        y + CARD_STEP
+    }
+
+    /// A one-line card with a row of choices; `current` is the id of the selected one.
+    fn choice_card(&mut self, y: f32, glyph: char, title: &str, desc: &str, options: &[(&'static str, &str)], current: &str, hit: fn(&'static str) -> Hit) -> f32 {
+        self.card(y, CARD_H, Some((glyph, None)), title, desc);
+        let opts: Vec<(&str, Hit)> = options.iter().map(|(id, name)| (*name, hit(id))).collect();
+        let selected = options.iter().position(|(id, _)| *id == current).unwrap_or(usize::MAX);
+        self.segmented(RIGHT, y + CARD_H / 2.0, &opts, selected);
+        y + CARD_STEP
+    }
+
     /// Windows 11 toggle switch, right-aligned at `right`.
     fn toggle(&mut self, right: f32, cy: f32, on: bool, hit: Hit, label: bool) -> Rect {
-        let r = Rect::new(right - 40.0, cy - 10.0, 40.0, 20.0);
+        let r = Rect::new(right - 42.0, cy - 12.0, 42.0, 24.0);
         let hovered = self.hover.as_ref() == Some(&hit);
         // Ease the knob toward its target; the first sighting starts in place (no animation).
         let target = if on { 1.0 } else { 0.0 };
@@ -1311,16 +1422,16 @@ impl Settings {
         let lerp = |x: f32, y: f32| x + (y - x) * t;
         // Track: outline fades into the accent fill as the knob travels.
         let fill = rgba(lerp(0.0, a.r), lerp(0.0, a.g), lerp(0.0, a.b), lerp(if hovered { 0.06 } else { 0.0 }, 1.0));
-        self.canvas.fill(r, 10.0, fill);
-        self.canvas.stroke(r, 10.0, 1.0, white(0.6 * (1.0 - t)));
+        self.canvas.fill(r, 12.0, fill);
+        self.canvas.stroke(r, 12.0, 1.0, white(0.6 * (1.0 - t)));
         let knob = if hovered { 1.0 } else { 0.0 };
-        let radius = lerp(5.0 + knob, 6.0 + knob);
+        let radius = lerp(6.5 + knob, 8.0 + knob);
         let color = rgba(lerp(0.8, 0.0), lerp(0.8, 0.0), lerp(0.8, 0.0), lerp(0.8, 0.85));
-        self.canvas.circle(r.x + lerp(10.0, 30.0), cy, radius, color);
+        self.canvas.circle(r.x + lerp(12.0, 30.0), cy, radius, color);
         let mut hit_rect = r;
         if label {
             self.canvas.text(if on { "On" } else { "Off" }, Rect::new(r.x - 44.0, cy - 10.0, 34.0, 20.0), Font::Text, 13.0, 400, white(0.9), Align::Right);
-            hit_rect = Rect::new(r.x - 48.0, r.y - 6.0, r.w + 48.0, r.h + 12.0);
+            hit_rect = Rect::new(r.x - 48.0, r.y - 4.0, r.w + 48.0, r.h + 8.0);
         }
         self.regions.push((hit_rect, hit));
         r
@@ -1330,8 +1441,7 @@ impl Settings {
         let w = self.canvas.measure(text, Font::Text, 13.0, 400) + 28.0;
         let r = Rect::new(right - w, cy - 16.0, w, 32.0);
         let hovered = self.hover.as_ref() == Some(&hit);
-        self.canvas.fill(r, 5.0, white(if hovered { 0.1 } else { 0.07 }));
-        self.canvas.stroke(r, 5.0, 1.0, white(0.07));
+        self.canvas.fill(r, CONTROL_RADIUS, white(if hovered { 0.135 } else { 0.09 }));
         self.canvas.text(text, r, Font::Text, 13.0, 400, white(0.92), Align::Center);
         self.regions.push((r, hit));
         r.x
@@ -1342,17 +1452,15 @@ impl Settings {
         let widths: Vec<f32> = options.iter().map(|(t, _)| self.canvas.measure(t, Font::Text, 12.5, 500) + 26.0).collect();
         let total: f32 = widths.iter().sum::<f32>() + 8.0;
         let outer = Rect::new(right - total, cy - 17.0, total, 34.0);
-        self.canvas.fill(outer, 7.0, white(0.05));
-        self.canvas.stroke(outer, 7.0, 1.0, white(0.07));
+        self.canvas.fill(outer, CONTROL_RADIUS, white(0.045));
         let mut x = outer.x + 4.0;
         for (i, ((text, hit), w)) in options.iter().zip(&widths).enumerate() {
             let r = Rect::new(x, cy - 13.0, *w, 26.0);
             let hov = self.hover.as_ref() == Some(hit);
             if i == selected {
-                self.canvas.fill(r, 5.0, white(0.12));
-                self.canvas.fill(Rect::new(r.x + r.w / 2.0 - 8.0, r.y + r.h - 3.0, 16.0, 2.5), 1.25, self.accent());
+                self.canvas.fill(r, CONTROL_RADIUS - 3.0, white(0.135));
             } else if hov {
-                self.canvas.fill(r, 5.0, white(0.05));
+                self.canvas.fill(r, CONTROL_RADIUS - 3.0, white(0.05));
             }
             self.canvas.text(text, r, Font::Text, 12.5, if i == selected { 600 } else { 400 }, white(if i == selected { 0.97 } else { 0.75 }), Align::Center);
             self.regions.push((r, hit.clone()));
@@ -1418,39 +1526,44 @@ impl Settings {
     // ---- pages ---------------------------------------------------------------------
 
     fn page_general(&mut self, mut y: f32) -> f32 {
-        y = self.section("Startup", y);
-        self.card(y, 68.0, Some(('\u{E7E8}', None)), "Start with Windows", "Open Lumen when you sign in");
-        self.toggle(RIGHT, y + 34.0, self.status.autostart, Hit::Autostart, true);
-        y += 68.0 + 24.0;
-
-        y = self.section("Games", y);
-        self.card(y, 68.0, Some(('\u{E7FC}', None)), "Pause in fullscreen", "Hide the island, notifications and skins while a game is fullscreen");
-        self.toggle(RIGHT, y + 34.0, self.cfg.pause_in_fullscreen, Hit::PauseInFullscreen, true);
-        y += 68.0 + 24.0;
-
-        y = self.section("Modules", y);
-        let modules: [(&'static str, char, &str, &str, bool); 5] = [
-            ("clock", '\u{E8B7}', "Skins", "Rainmeter skins on your desktop", self.cfg.modules.clock),
-            ("launcher", '\u{E721}', "Launcher", "PowerToys Run replacement", self.cfg.modules.launcher),
-            ("island", '\u{E7F4}', "Island", "Clipboard history and media dock", self.cfg.modules.island),
-            ("macnotif", '\u{EA8F}', "Notifications", "macOS-style notification stack", self.cfg.modules.macnotif),
-            ("taskbar", '\u{E7C4}', "Clear taskbar","TranslucentTB replacement", self.cfg.modules.taskbar),
-        ];
-        for (id, g, name, desc, on) in modules {
-            self.card(y, 68.0, Some((g, None)), name, desc);
-            self.toggle(RIGHT, y + 34.0, on, Hit::Module(id), true);
-            y += 72.0;
+        match self.tab() {
+            0 => {
+                let modules: [(&'static str, char, &str, &str, bool); 5] = [
+                    ("clock", '\u{E8B7}', "Skins", "Rainmeter skins on your desktop", self.cfg.modules.clock),
+                    ("launcher", '\u{E721}', "Launcher", "PowerToys Run replacement", self.cfg.modules.launcher),
+                    ("island", '\u{E7F4}', "Island", "Clipboard history and media dock", self.cfg.modules.island),
+                    ("macnotif", '\u{EA8F}', "Notifications", "macOS-style notification stack", self.cfg.modules.macnotif),
+                    ("taskbar", '\u{E7C4}', "Clear taskbar", "TranslucentTB replacement", self.cfg.modules.taskbar),
+                ];
+                for (id, g, name, desc, on) in modules {
+                    y = self.toggle_card(y, g, name, desc, on, Hit::Module(id));
+                }
+                y
+            }
+            1 => {
+                y = self.toggle_card(y, '\u{E7E8}', "Start with Windows", "Open Lumen when you sign in", self.status.autostart, Hit::Autostart);
+                self.toggle_card(y, '\u{E7FC}', "Pause in fullscreen", "Hide the island, notifications and skins while a game is fullscreen", self.cfg.pause_in_fullscreen, Hit::PauseInFullscreen)
+            }
+            _ => {
+                self.card(y, CARD_H, Some(('\u{E9D9}', None)), "Logs and settings file", "For when something looks wrong");
+                let x = self.button(RIGHT, y + 34.0, "Open log folder", Hit::OpenLog);
+                self.button(x - 8.0, y + 34.0, "Open settings file", Hit::OpenConfig);
+                y + CARD_STEP
+            }
         }
-        y += 20.0;
-        y = self.section("Troubleshooting", y);
-        self.card(y, 68.0, Some(('\u{E9D9}', None)), "Logs and settings file", "For when something looks wrong");
-        let x = self.button(RIGHT, y + 34.0, "Open log folder", Hit::OpenLog);
-        self.button(x - 8.0, y + 34.0, "Open settings file", Hit::OpenConfig);
-        y + 68.0
     }
 
-    fn page_appearance(&mut self, mut y: f32) -> f32 {
-        y = self.section("Theme", y);
+    fn page_appearance(&mut self, y: f32) -> f32 {
+        if self.tab() == 0 { self.appearance_theme(y) } else { self.appearance_backdrop(y) }
+    }
+
+    fn appearance_backdrop(&mut self, y: f32) -> f32 {
+        let current = self.cfg.appearance.backdrop.clone();
+        let y = self.choice_card(y, '\u{E81E}', "Material", "Mica is nearly free; Acrylic blurs live", theme::BACKDROPS, &current, Hit::Backdrop);
+        self.slider_card(y, '\u{E793}', "Tint strength", "0% shows pure Mica, 100% is a solid colour", Slider::Strength)
+    }
+
+    fn appearance_theme(&mut self, mut y: f32) -> f32 {
         let card = self.card(y, 150.0, Some(('\u{E790}', None)), "Colour", "Tints the Mica backdrop of the launcher and this window");
         let mut x = card.x + 74.0;
         let cy = y + 100.0;
@@ -1477,7 +1590,7 @@ impl Settings {
             self.regions.push((r, hit));
             x += 66.0;
         }
-        y += 154.0;
+        y += 156.0;
 
         self.card(y, 142.0, Some(('\u{E771}', None)), "Custom colour", "Adjusting these switches to a custom theme");
         let rail = Self::hue_rail();
@@ -1486,35 +1599,30 @@ impl Settings {
         let (h, _, _) = theme::to_hsv(tint);
         let dark: Vec<Color> = (0..=4).map(|i| { let c = theme::hsv(h, 0.6, i as f32 * 0.1); rgba(c[0], c[1], c[2], 1.0) }).collect();
         self.slider_row(y + 98.0, "Brightness", Slider::TintLight, Some(&dark));
-        y += 146.0;
-
-        self.card(y, 68.0, Some(('\u{E793}', None)), "Tint strength", "0% shows pure Mica, 100% is a solid colour");
-        let s = Slider::Strength;
-        let value = self.slider_label(s);
-        self.slider(RIGHT - 300.0 - 56.0, y + 34.0, 300.0, s, None);
-        self.canvas.text(&value, Rect::new(RIGHT - 48.0, y + 16.0, 48.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0 + 20.0;
-
-        y = self.section("Backdrop", y);
-        self.card(y, 68.0, Some(('\u{E81E}', None)), "Material", "Mica is nearly free; Acrylic blurs live");
-        let opts: Vec<(&str, Hit)> = theme::BACKDROPS.iter().map(|(id, name)| (*name, Hit::Backdrop(id))).collect();
-        let sel = theme::BACKDROPS.iter().position(|(id, _)| *id == self.cfg.appearance.backdrop).unwrap_or(0);
-        self.segmented(RIGHT, y + 34.0, &opts, sel);
-        y + 68.0
+        y + 146.0
     }
 
     /// The skin library (a folder tree like Rainmeter's manager) and the options of the selected skin.
-    fn page_skins(&mut self, mut y: f32) -> f32 {
-        y = self.section("Skins", y);
-        self.card(y, 68.0, Some(('\u{E8B7}', None)), "Show skins", "Master switch for every skin below");
-        self.toggle(RIGHT, y + 34.0, self.cfg.modules.clock, Hit::Module("clock"), true);
-        y += 72.0;
-        let dir = if self.status.skins_dir.is_empty() { "Rainmeter's Skins folder wasn't found".to_string() } else { self.status.skins_dir.clone() };
-        self.card(y, 68.0, Some(('\u{E838}', None)), "Skins folder", &dir);
+    fn page_skins(&mut self, y: f32) -> f32 {
+        match self.tab() {
+            0 => self.skin_library(y),
+            1 => self.skin_options(y),
+            _ => self.skin_behaviour(y),
+        }
+    }
+
+    fn skin_library(&mut self, mut y: f32) -> f32 {
+        y = self.toggle_card(y, '\u{E8B7}', "Show skins", "Master switch for every skin below", self.cfg.modules.clock, Hit::Module("clock"));
+        let dir = match &self.notice {
+            Some(notice) => notice.clone(),
+            None if self.status.skins_dir.is_empty() => "Rainmeter's Skins folder wasn't found".to_string(),
+            None => self.status.skins_dir.clone(),
+        };
+        self.card(y, CARD_H, Some(('\u{E838}', None)), "Skins folder", &dir);
         let x = self.button(RIGHT, y + 34.0, "Open", Hit::OpenSkins);
         let x = self.button(x - 8.0, y + 34.0, "Refresh", Hit::RefreshSkins);
         self.button(x - 8.0, y + 34.0, "Import", Hit::ImportSkin);
-        y += 72.0 + 20.0;
+        y += CARD_STEP + 10.0;
 
         // ---- library -----------------------------------------------------------------------
         let running = self.cfg.skins.iter().filter(|k| k.enabled).count();
@@ -1552,7 +1660,7 @@ impl Settings {
                 Some((path, open)) => {
                     let hit = Hit::Expand(path.clone());
                     let hov = self.hover.as_ref() == Some(&hit);
-                    self.canvas.fill(r, 6.0, white(if hov { 0.07 } else { 0.04 }));
+                    self.canvas.fill(r, CONTROL_RADIUS, white(if hov { 0.07 } else { 0.045 }));
                     self.canvas.glyph(if *open { '\u{E70D}' } else { '\u{E76C}' }, Rect::new(r.x + 12.0 + indent, y, 18.0, 40.0), 11.0, white(0.7));
                     self.canvas.glyph('\u{E8B7}', Rect::new(r.x + 34.0 + indent, y, 22.0, 40.0), 15.0, rgba(0.94, 0.62, 0.15, 1.0));
                     self.canvas.text(&row.name, Rect::new(r.x + 64.0 + indent, y, CONTENT_W - 120.0, 40.0), Font::Text, 13.5, 500, white(0.92), Align::Left);
@@ -1563,7 +1671,7 @@ impl Settings {
                     let selected = on && self.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&row.rel));
                     let select = Hit::SelectSkin(row.rel.clone());
                     let hov = self.hover.as_ref() == Some(&select);
-                    self.canvas.fill(r, 6.0, white(if selected { 0.1 } else if hov { 0.07 } else { 0.035 }));
+                    self.canvas.fill(r, CONTROL_RADIUS, white(if selected { 0.1 } else if hov { 0.07 } else { 0.035 }));
                     if selected {
                         self.canvas.fill(Rect::new(r.x, y + 10.0, 3.0, 20.0), 1.5, self.accent());
                     }
@@ -1578,18 +1686,25 @@ impl Settings {
                     }
                     self.regions.push((r, select));
                     self.toggle(RIGHT, y + 20.0, on, Hit::SkinToggle(row.rel.clone()), false);
+                    if selected {
+                        self.button(RIGHT - 130.0, y + 20.0, "Options", Hit::Tab(SKIN_OPTIONS_TAB));
+                    }
                 }
             }
-            y += 42.0;
+            y += 44.0;
         }
-        y += 18.0;
+        y
+    }
 
-        // ---- options of the selected skin -----------------------------------------------------------
+    /// The options of the skin selected in the library.
+    fn skin_options(&mut self, mut y: f32) -> f32 {
         let Some(rel) = self.selected.clone().filter(|r| self.cfg.skin(r).is_some_and(|k| k.enabled)) else {
-            return y;
+            self.card(y, CARD_H, Some(('\u{E8B7}', None)), "No skin selected", "Turn a skin on in the library to change its size, colour and place");
+            self.button(RIGHT, y + 34.0, "Open library", Hit::Tab(0));
+            return y + CARD_STEP;
         };
         let title = rel.rsplit('\\').next().unwrap_or(&rel).trim_end_matches(".ini").to_string();
-        y = self.section(&format!("Options  ·  {title}"), y);
+        y = self.section(&title, y);
         let note = self.status.skin_notes.iter().find(|(k, _)| k.eq_ignore_ascii_case(&rel)).map(|(_, n)| n.clone()).unwrap_or_default();
         let (state, color) = if note.is_empty() {
             if self.status.skins_running == 0 { ("Starting…".to_string(), white(0.5)) } else { ("Fully supported".to_string(), rgba(0.42, 0.85, 0.55, 1.0)) }
@@ -1598,18 +1713,15 @@ impl Settings {
         };
         self.card(y, 68.0, Some(('\u{E73E}', None)), "Compatibility", "Lumen draws text and shapes, and time. More meters are coming");
         self.canvas.text(&state, Rect::new(RIGHT - 320.0, y, 320.0, 68.0), Font::Text, 12.5, 400, color, Align::Right);
-        y += 72.0;
+        y += CARD_STEP;
 
-        self.card(y, 68.0, Some(('\u{E740}', None)), "Size", "Scales the whole skin");
-        let v = self.slider_label(Slider::ClockSize);
-        self.slider(RIGHT - 356.0, y + 34.0, 300.0, Slider::ClockSize, None);
-        self.canvas.text(&v, Rect::new(RIGHT - 48.0, y + 16.0, 48.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E793}', None)), "Opacity", "How see-through the skin is");
-        let v = self.slider_label(Slider::ClockOpacity);
-        self.slider(RIGHT - 356.0, y + 34.0, 300.0, Slider::ClockOpacity, None);
-        self.canvas.text(&v, Rect::new(RIGHT - 48.0, y + 16.0, 48.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0;
+        let moving = self.is_moving(&rel);
+        self.card(y, CARD_H, Some(('\u{E7C2}', None)), "Move on the desktop", if moving { "Drag the skin on your desktop, then press Done. Other skins can move too" } else { "Lets you drag this skin to a new spot" });
+        let x = self.button(RIGHT, y + 34.0, if moving { "Done" } else { "Move" }, Hit::MoveClock);
+        self.button(x - 8.0, y + 34.0, "Reset all", Hit::ResetClock);
+        y += CARD_STEP;
+        y = self.slider_card(y, '\u{E740}', "Size", "Scales the whole skin", Slider::ClockSize);
+        y = self.slider_card(y, '\u{E793}', "Opacity", "How see-through the skin is", Slider::ClockOpacity);
         self.card(y, 68.0, Some(('\u{E823}', None)), "Time format", "For skins that show the time");
         let sel = match self.sel().hour24 {
             None => 0,
@@ -1617,7 +1729,7 @@ impl Settings {
             Some(true) => 2,
         };
         self.segmented(RIGHT, y + 34.0, &[("Skin's setting", Hit::Hour(None)), ("12-hour", Hit::Hour(Some(false))), ("24-hour", Hit::Hour(Some(true)))], sel);
-        y += 72.0;
+        y += CARD_STEP;
 
         // Colour: skin default, swatches, then hue and saturation for anything else.
         self.card(y, 172.0, Some(('\u{E771}', None)), "Colour", "Text and lines");
@@ -1638,19 +1750,13 @@ impl Settings {
         let (h, _, _) = theme::to_hsv(current.unwrap_or([1.0; 3]));
         let sats: Vec<Color> = (0..=4).map(|i| { let c = theme::hsv(h, i as f32 * 0.25, 1.0); rgba(c[0], c[1], c[2], 1.0) }).collect();
         self.slider_row(y + 134.0, "Saturation", Slider::ClockSat, Some(&sats));
-        y += 176.0 + 20.0;
+        y + 176.0
+    }
 
-        let moving = self.is_moving(&rel);
-        self.card(y, 68.0, Some(('\u{E80A}', None)), "Snap to grid", "Skins lock onto a shared grid, the screen center and the edges while you drag");
-        self.toggle(RIGHT, y + 34.0, self.cfg.skin_grid, Hit::SkinGrid, true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E774}', None)), "Skins can use the internet", "Weather, news and other WebParser measures download pages in the background. Off keeps skins offline");
-        self.toggle(RIGHT, y + 34.0, self.cfg.skin_web, Hit::SkinWeb, true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E7C2}', None)), "Move on the desktop", if moving { "Drag the skin on your desktop, then press Done. Other skins can move too" } else { "Lets you drag this skin to a new spot" });
-        let x = self.button(RIGHT, y + 34.0, if moving { "Done" } else { "Move" }, Hit::MoveClock);
-        self.button(x - 8.0, y + 34.0, "Reset all", Hit::ResetClock);
-        y += 72.0;
+    /// Settings shared by every skin.
+    fn skin_behaviour(&mut self, mut y: f32) -> f32 {
+        y = self.toggle_card(y, '\u{E80A}', "Snap to grid", "While you drag, skins lock onto a grid, the centre and the edges", self.cfg.skin_grid, Hit::SkinGrid);
+        y = self.toggle_card(y, '\u{E774}', "Skins can use the internet", "Weather and news skins download pages; off keeps them offline", self.cfg.skin_web, Hit::SkinWeb);
         self.card(y, 68.0, Some(('\u{E72C}', None)), "Reload skins", "Edits to skin files also reload on their own within a minute");
         let x = self.button(RIGHT, y + 34.0, "Reload", Hit::ReloadSkin);
         if let Some(note) = self.notice.clone() {
@@ -1661,264 +1767,194 @@ impl Settings {
         y + 68.0
     }
 
-    fn page_island(&mut self, mut y: f32) -> f32 {
-        let right = RIGHT;
-        y = self.section("Island", y);
-        self.card(y, 68.0, Some(('\u{E7F4}', None)), "Island", "Hidden until the cursor reaches the screen edge");
-        self.toggle(right, y + 34.0, self.cfg.modules.island, Hit::Module("island"), true);
-        y += 72.0;
-
-        self.card(y, 68.0, Some(('\u{E77F}', None)), "Paste on click", "Clicking a clipboard item also pastes it into the focused field");
-        self.toggle(right, y + 34.0, self.cfg.island.paste_on_click, Hit::IslandPaste, true);
-        y += 72.0;
-
-        self.card(y, 68.0, Some(('\u{E7E7}', None)), "Copy nudge", "Pops the island out for a moment when you copy something");
-        self.toggle(right, y + 34.0, self.cfg.island.copy_nudge, Hit::IslandNudge, true);
-        y += 72.0;
-        if self.cfg.island.copy_nudge {
-            self.card(y, 68.0, Some(('\u{E916}', None)), "Nudge length", "How long it stays out before disappearing");
-            let v = self.slider_label(Slider::IslandNudgeMs);
-            self.slider(RIGHT - 366.0, y + 34.0, 300.0, Slider::IslandNudgeMs, None);
-            self.canvas.text(&v, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-            y += 72.0;
+    fn page_island(&mut self, y: f32) -> f32 {
+        match self.tab() {
+            0 => self.island_general(y),
+            1 => self.island_clipboard(y),
+            2 => self.island_sound(y),
+            3 => self.island_tabs(y),
+            4 => self.island_look(y),
+            5 => self.island_glass(y),
+            _ => self.island_motion(y),
         }
+    }
 
-        self.card(y, 68.0, Some(('\u{E81C}', None)), "History", "How many days of clipboard items are kept");
-        let v = self.slider_label(Slider::IslandHistory);
-        self.slider(RIGHT - 366.0, y + 34.0, 300.0, Slider::IslandHistory, None);
-        self.canvas.text(&v, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0;
+    fn island_general(&mut self, mut y: f32) -> f32 {
+        let side = self.cfg.island.side.clone();
+        y = self.toggle_card(y, '\u{E7F4}', "Island", "Hidden until the cursor reaches the screen edge", self.cfg.modules.island, Hit::Module("island"));
+        y = self.choice_card(y, '\u{E7C9}', "Dock side", "Which screen edge it grows from", &[("left", "Left"), ("top", "Top"), ("right", "Right")], &side, Hit::IslandSide);
+        self.slider_card(y, '\u{E740}', "Size", "Scales the whole island, text and art", Slider::IslandScale)
+    }
 
-        self.card(y, 68.0, Some(('\u{E7C9}', None)), "Dock side", "Which screen edge it grows from");
-        let sides: [(&'static str, &str); 3] = [("left", "Left"), ("top", "Top"), ("right", "Right")];
-        let opts: Vec<(&str, Hit)> = sides.iter().map(|(id, n)| (*n, Hit::IslandSide(id))).collect();
-        let sel = sides.iter().position(|(id, _)| *id == self.cfg.island.side).unwrap_or(2);
-        self.segmented(right, y + 34.0, &opts, sel);
-        y += 72.0;
-
-        self.card(y, 68.0, Some(('\u{E740}', None)), "Size", "Scales the whole island, text and art");
-        let v = self.slider_label(Slider::IslandScale);
-        self.slider(RIGHT - 356.0, y + 34.0, 300.0, Slider::IslandScale, None);
-        self.canvas.text(&v, Rect::new(RIGHT - 48.0, y + 16.0, 48.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0 + 20.0;
-
-        y = self.section("Features", y);
-        let feats: [(char, &str, &str, &'static str, bool); 6] = [
-            ('\u{E734}', "Clipboard tools", "Pin, delete and search clipboard items", "tools", self.cfg.island.clip_tools),
-            ('\u{E91B}', "Clipboard images", "Keep copied images, shown as thumbnails", "images", self.cfg.island.clip_images),
-            ('\u{E767}', "Volume and brightness", "Sound tab: per-app mixer and brightness", "media", self.cfg.island.media_controls),
-            ('\u{E71D}', "Quick launch tab", "Pinned apps and folders; drop a file on the tab to pin", "launch", self.cfg.island.tab_launch),
-            ('\u{E9D9}', "System tab", "CPU, memory and battery, updated only while open", "system", self.cfg.island.tab_system),
-            ('\u{E70B}', "Sticky notes tab", "Quick notes saved on disk", "shelf", self.cfg.island.tab_shelf),
-        ];
-        for (g, t, s, id, on) in feats {
-            self.card(y, 68.0, Some((g, None)), t, s);
-            self.toggle(right, y + 34.0, on, Hit::IslandFeat(id), true);
-            y += 72.0;
-        }
-        y += 20.0;
-
-        y = self.section("Animation", y);
-        self.card(y, 68.0, Some(('\u{E7AC}', None)), "Style", "Liquid pulls out of the edge like a drop");
-        let styles: [(&'static str, &str); 4] = [("liquid", "Liquid"), ("fade", "Fade"), ("zoom", "Zoom"), ("none", "None")];
-        let opts: Vec<(&str, Hit)> = styles.iter().map(|(id, n)| (*n, Hit::IslandAnim(id))).collect();
-        let sel = styles.iter().position(|(id, _)| *id == self.cfg.island.animation).unwrap_or(0);
-        self.segmented(right, y + 34.0, &opts, sel);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E916}', None)), "Speed", "Shorter is snappier; 0 turns the animation off");
-        let v = self.slider_label(Slider::IslandAnimMs);
-        self.slider(RIGHT - 366.0, y + 34.0, 300.0, Slider::IslandAnimMs, None);
-        self.canvas.text(&v, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0 + 20.0;
-
-        y = self.section("Look", y);
-        // Pickers sit on a second row inside a taller card so long option lists fit.
+    fn island_clipboard(&mut self, mut y: f32) -> f32 {
         let isl = self.cfg.island.clone();
-        let pick = |me: &mut Self, y: f32, glyph: char, title: &str, desc: &str, opts: &[(&'static str, &str)], cur: &str, hit: fn(&'static str) -> Hit| {
-            me.card(y, 108.0, Some((glyph, None)), title, desc);
-            let o: Vec<(&str, Hit)> = opts.iter().map(|(id, n)| (*n, hit(id))).collect();
-            let sel = opts.iter().position(|(id, _)| *id == cur).unwrap_or(usize::MAX);
-            me.segmented(RIGHT, y + 82.0, &o, sel);
-            y + 112.0
-        };
-        y = pick(self, y, '\u{E790}', "Theme", "A preset for every knob below; changing a knob makes it Custom",
-            &[("smoke", "Smoke"), ("ink", "Ink"), ("frost", "Frost"), ("liquid", "Liquid"), ("aura", "Aura"), ("custom", "Custom")], &isl.theme, Hit::IslandPreset);
-        y = pick(self, y, '\u{E771}', "Tint colour", "Colour washed over the glass; text flips dark or light to stay readable",
-            &[("dark", "Dark"), ("light", "Light"), ("accent", "Accent"), ("clear", "Clear")], &isl.tint, Hit::IslandTint);
-        let fonts: Vec<(&'static str, &str)> = crate::config::ISLAND_FONTS.iter().map(|f| (*f, *f)).collect();
-        y = pick(self, y, '\u{E8D2}', "Font", "Falls back to Segoe UI if not installed", &fonts, &isl.font, Hit::IslandFont);
-        y = pick(self, y, '\u{E8A9}', "Tabs", "How the tab bar looks",
-            &[("pills", "Pills"), ("segmented", "Segmented"), ("underline", "Underline")], &isl.tab_style, Hit::IslandTabs);
-        self.card(y, 68.0, Some(('\u{E8B9}', None)), "Tab icons", "Show icons instead of words in the tab bar");
-        self.toggle(right, y + 34.0, isl.tab_icons, Hit::IslandTabIcons, true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E8D6}', None)), "Album colours", "While Spotify is the front player, tint the island from its album cover");
-        self.toggle(right, y + 34.0, isl.cover_colors, Hit::IslandCoverColors, true);
-        y += 72.0;
-        let rows: [(char, &str, &str, Slider); 7] = [
-            ('\u{E793}', "Tint amount", "How much tint colour covers the glass: 0% none, 100% solid", Slider::IslandOpacity),
-            ('\u{E727}', "Frost", "How blurred the desktop behind looks; 0 turns the glass off", Slider::IslandBlur),
-            ('\u{E706}', "Vibrance", "How colourful the blurred desktop is: 100% as-is, higher is punchier", Slider::IslandSat),
-            ('\u{E7B3}', "Outline", "Thin light rim around the island; 0% hides it", Slider::IslandEdge),
-            ('\u{E71A}', "Corner radius", "Roundness of the open panel", Slider::IslandRadius),
-            ('\u{E8E9}', "Text size", "Base font size", Slider::IslandFontSize),
-            ('\u{E790}', "Accent hue", "Shade used when Tint colour is Accent", Slider::IslandHue),
-        ];
-        for (g, t, d, s) in rows {
-            self.card(y, 68.0, Some((g, None)), t, d);
-            let v = self.slider_label(s);
-            let hue = (s == Slider::IslandHue).then(Self::hue_rail);
-            self.slider(RIGHT - 366.0, y + 34.0, 300.0, s, hue.as_deref());
-            if s != Slider::IslandHue {
-                self.canvas.text(&v, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-            }
-            y += 72.0;
+        y = self.toggle_card(y, '\u{E77F}', "Paste on click", "Clicking an item also pastes it into the focused field", isl.paste_on_click, Hit::IslandPaste);
+        y = self.toggle_card(y, '\u{E734}', "Clipboard tools", "Pin, delete and search clipboard items", isl.clip_tools, Hit::IslandFeat("tools"));
+        y = self.toggle_card(y, '\u{E91B}', "Clipboard images", "Keep copied images, shown as thumbnails", isl.clip_images, Hit::IslandFeat("images"));
+        let sub = if isl.side == "top" { "How many clipboard cards are visible before you scroll" } else { "Visible before you scroll, in two columns" };
+        y = self.slider_card(y, '\u{F0E2}', "Cards shown at once", sub, Slider::IslandCards);
+        y = self.slider_card(y, '\u{E81C}', "History", "How many days of clipboard items are kept", Slider::IslandHistory);
+        y = self.toggle_card(y, '\u{E7E7}', "Copy nudge", "Pops the island out for a moment when you copy something", isl.copy_nudge, Hit::IslandNudge);
+        if isl.copy_nudge {
+            y = self.slider_card(y, '\u{E916}', "Nudge length", "How long it stays out before disappearing", Slider::IslandNudgeMs);
         }
-        self.card(y, 68.0, Some(('\u{E7F4}', None)), "Grain", "Fine noise over the glass");
-        self.toggle(right, y + 34.0, self.cfg.island.grain, Hit::IslandGrain, true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E706}', None)), "Sheen", "Soft light across the top");
-        self.toggle(right, y + 34.0, self.cfg.island.sheen, Hit::IslandSheen, true);
-        y += 72.0;
-        self.card(y, 108.0, Some(('\u{E771}', None)), "Dark colour", "Shade used when Tint colour is Dark");
-        let current = theme::parse_hex(&self.cfg.island.bg).unwrap_or([0.0; 3]);
-        let mut x = CONTENT_X + 74.0;
-        let cy = y + 84.0;
+        y
+    }
+
+    fn island_sound(&mut self, mut y: f32) -> f32 {
+        let isl = self.cfg.island.clone();
+        y = self.toggle_card(y, '\u{E767}', "Volume and brightness", "Per-app mixer and brightness in the Sound tab", isl.media_controls, Hit::IslandFeat("media"));
+        y = self.toggle_card(y, '\u{E720}', "Microphone", "Mic volume and mute in the Sound tab, plus shortcuts", isl.mic_controls, Hit::IslandFeat("mic"));
+        if !isl.mic_controls {
+            return y;
+        }
+        let keys = [('\u{E720}', "Mute or unmute mic", "mic_mute"), ('\u{E710}', "Mic volume up", "mic_up"), ('\u{E738}', "Mic volume down", "mic_down")];
+        for (i, (glyph, title, id)) in keys.into_iter().enumerate() {
+            let (status, ok) = if !self.cfg.modules.island {
+                ("Island is off", true)
+            } else if self.hotkey_mut(id).is_empty() {
+                ("Click the field to set one", true)
+            } else if self.status.mic_hotkey_ok[i] {
+                ("Works in every app", true)
+            } else {
+                ("In use by another app or shortcut", false)
+            };
+            y = self.shortcut_card(y, glyph, title, status, ok, id);
+        }
+        y
+    }
+
+    fn island_tabs(&mut self, mut y: f32) -> f32 {
+        let isl = self.cfg.island.clone();
+        y = self.toggle_card(y, '\u{E71D}', "Quick launch tab", "Pinned apps and folders; drop a file on the tab to pin", isl.tab_launch, Hit::IslandFeat("launch"));
+        y = self.toggle_card(y, '\u{E9D9}', "System tab", "CPU, memory and battery, updated only while open", isl.tab_system, Hit::IslandFeat("system"));
+        y = self.toggle_card(y, '\u{E70B}', "Sticky notes tab", "Quick notes saved on disk", isl.tab_shelf, Hit::IslandFeat("shelf"));
+        y = self.choice_card(y, '\u{E8A9}', "Tab style", "How the tab bar looks", &[("pills", "Pills"), ("segmented", "Segmented"), ("underline", "Underline")], &isl.tab_style, Hit::IslandTabs);
+        self.toggle_card(y, '\u{E8B9}', "Tab icons", "Show icons instead of words in the tab bar", isl.tab_icons, Hit::IslandTabIcons)
+    }
+
+    fn island_look(&mut self, mut y: f32) -> f32 {
+        let isl = self.cfg.island.clone();
+        let themes = [("smoke", "Smoke"), ("ink", "Ink"), ("frost", "Frost"), ("liquid", "Liquid"), ("aura", "Aura"), ("custom", "Custom")];
+        y = self.choice_card(y, '\u{E790}', "Theme", "Sets Look and Glass in one go", &themes, &isl.theme, Hit::IslandPreset);
+        let tints = [("dark", "Dark"), ("light", "Light"), ("accent", "Accent"), ("clear", "Clear")];
+        y = self.choice_card(y, '\u{E771}', "Tint colour", "Colour washed over the glass", &tints, &isl.tint, Hit::IslandTint);
+        y = self.toggle_card(y, '\u{E8D6}', "Album colours", "Tint the island from the album cover while Spotify plays", isl.cover_colors, Hit::IslandCoverColors);
+        let fonts = crate::config::ISLAND_FONTS.map(|f| (f, f));
+        y = self.choice_card(y, '\u{E8D2}', "Font", "Segoe UI if not installed", &fonts, &isl.font, Hit::IslandFont);
+        y = self.slider_card(y, '\u{E8E9}', "Text size", "Base font size", Slider::IslandFontSize);
+        y = self.slider_card(y, '\u{E71A}', "Corner radius", "Roundness of the open panel", Slider::IslandRadius);
+        y = self.slider_card(y, '\u{E790}', "Accent hue", "Used when Tint colour is Accent", Slider::IslandHue);
+
+        self.card(y, CARD_H, Some(('\u{E771}', None)), "Dark colour", "Used when Tint colour is Dark");
+        let current = theme::parse_hex(&isl.bg).unwrap_or([0.0; 3]);
+        let mut x = RIGHT - 14.0 - 34.0 * (SWATCHES.len() - 1) as f32;
         for &sw in SWATCHES {
             let c = theme::rgb(sw);
             let selected = theme::to_hex(current) == theme::to_hex(c);
-            self.swatch(x, cy, rgba(c[0], c[1], c[2], 1.0), selected, Hit::IslandBg(sw));
+            self.swatch(x, y + CARD_H / 2.0, rgba(c[0], c[1], c[2], 1.0), selected, Hit::IslandBg(sw));
             x += 34.0;
         }
-        y + 108.0
+        y + CARD_STEP
+    }
+
+    fn island_glass(&mut self, mut y: f32) -> f32 {
+        let rows: [(char, &str, &str, Slider); 4] = [
+            ('\u{E793}', "Tint amount", "0% is clear glass, 100% is a solid colour", Slider::IslandOpacity),
+            ('\u{E727}', "Frost", "Blur of the desktop behind; 0 turns glass off", Slider::IslandBlur),
+            ('\u{E706}', "Vibrance", "How colourful the blurred desktop looks", Slider::IslandSat),
+            ('\u{E7B3}', "Outline", "Thin light rim around the island; 0% hides it", Slider::IslandEdge),
+        ];
+        for (glyph, title, desc, s) in rows {
+            y = self.slider_card(y, glyph, title, desc, s);
+        }
+        y = self.toggle_card(y, '\u{E7F4}', "Grain", "Fine noise over the glass", self.cfg.island.grain, Hit::IslandGrain);
+        self.toggle_card(y, '\u{E706}', "Sheen", "Soft light across the top", self.cfg.island.sheen, Hit::IslandSheen)
+    }
+
+    fn island_motion(&mut self, mut y: f32) -> f32 {
+        let animation = self.cfg.island.animation.clone();
+        y = self.choice_card(y, '\u{E7AC}', "Style", "Liquid pulls out of the edge like a drop", &[("liquid", "Liquid"), ("fade", "Fade"), ("zoom", "Zoom"), ("none", "None")], &animation, Hit::IslandAnim);
+        self.slider_card(y, '\u{E916}', "Speed", "Shorter is snappier; 0 turns the animation off", Slider::IslandAnimMs)
     }
 
     fn page_macnotif(&mut self, mut y: f32) -> f32 {
-        let right = RIGHT;
         let mn = self.cfg.macnotif.clone();
-        y = self.section("Notifications", y);
-        self.card(y, 68.0, Some(('\u{EA8F}', None)), "Notifications", "Lumen's own notification stack; send one with lumen --notify");
-        self.toggle(right, y + 34.0, self.cfg.modules.macnotif, Hit::Module("macnotif"), true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E9D5}', None)), "Try it", "Posts a sample notification from a few apps");
-        self.button(right, y + 34.0, "Send test", Hit::MnTest);
-        y += 72.0;
-        for (k, name, sub) in [
-            (0u8, "Test as Discord", "Real Windows toast from Discord: banner hidden; the real Discord app plays its own sound, a fake toast cannot"),
-            (1, "Test as Telegram", "Real Windows toast from Telegram: banner hidden; the real Telegram app plays its own sound, a fake toast cannot"),
-            (2, "Test as other app", "Real Windows toast from an app with no sound of its own: plays the native Windows sound"),
-        ] {
-            self.card(y, 68.0, Some(('\u{E9D5}', None)), name, sub);
-            self.button(right, y + 34.0, "Send", Hit::MnTestApp(k));
-            y += 72.0;
+        match self.tab() {
+            0 => {
+                y = self.toggle_card(y, '\u{EA8F}', "Notifications", "Lumen's own notification stack; send one with lumen --notify", self.cfg.modules.macnotif, Hit::Module("macnotif"));
+                y = self.toggle_card(y, '\u{E7ED}', "Hide Windows notifications", "Turns every Windows toast off (Defender too) while this is on", mn.block_windows, Hit::MnBlockWin);
+                y = self.toggle_card(y, '\u{E708}', "Respect Focus mode", "Hold notifications while Windows Do not disturb is on", mn.respect_focus, Hit::MnFocus);
+                self.toggle_card(y, '\u{E7FC}', "Over fullscreen", "Keep showing while a fullscreen app or game is in front", mn.over_fullscreen, Hit::MnFullscreen)
+            }
+            1 => {
+                let corners = [("tl", "Top left"), ("tr", "Top right"), ("bl", "Bottom left"), ("br", "Bottom right")];
+                y = self.choice_card(y, '\u{E7C9}', "Corner", "Where the stack grows from", &corners, &mn.corner, Hit::MnCorner);
+                let screens = [("cursor", "Under cursor"), ("active", "Active window"), ("primary", "Primary")];
+                y = self.choice_card(y, '\u{E7F4}', "Screen", "Which monitor shows the stack", &screens, &mn.monitor, Hit::MnMonitor);
+                y = self.choice_card(y, '\u{E8FD}', "Style", "Stack fans out on hover; Tile lists them all", &[("stack", "Stack"), ("tile", "Tile")], &mn.mode, Hit::MnMode);
+                y = self.choice_card(y, '\u{E8CB}', "Order", "Which notification sits at the corner", &[("new", "Newest first"), ("old", "Oldest first")], &mn.order, Hit::MnOrder);
+                y = self.slider_card(y, '\u{E8FD}', "Shown at once", "More than this collapses into a +N pill", Slider::MnMax);
+                y = self.slider_card(y, '\u{E916}', "Stay time", "Before a card goes away; 0 keeps it", Slider::MnTimeout);
+                self.slider_card(y, '\u{E7B3}', "Screen margin", "Distance from the screen edge", Slider::MnMargin)
+            }
+            2 => {
+                y = self.slider_card(y, '\u{E740}', "Width", "Width of each card", Slider::MnWidth);
+                y = self.slider_card(y, '\u{E8A0}', "Gap", "Space between tiled or fanned out cards", Slider::MnGap);
+                y = self.slider_card(y, '\u{E71A}', "Corner radius", "Roundness of each card", Slider::MnRadius);
+                y = self.slider_card(y, '\u{E8B9}', "Icon size", "Size of the app icon or chat avatar", Slider::MnIcon);
+                y = self.toggle_card(y, '\u{E7C9}', "Icon background", "Tinted square behind the icon or avatar", mn.icon_bg, Hit::MnIconBg);
+                self.toggle_card(y, '\u{E8D2}', "Letter icon", "Show an app's first letter when it has no icon or picture", mn.letter_icon, Hit::MnLetter)
+            }
+            3 => {
+                y = self.slider_card(y, '\u{E727}', "Blur", "Blur of the screen behind; 0 is a flat tint", Slider::MnBlur);
+                y = self.slider_card(y, '\u{E790}', "Colour boost", "Saturation of the blurred backdrop", Slider::MnSat);
+                y = self.slider_card(y, '\u{E793}', "Tint amount", "How much dark tint covers the glass", Slider::MnTint);
+                self.toggle_card(y, '\u{E895}', "Live backdrop", "Blur follows what is behind the cards; uses a little more CPU", mn.live_blur, Hit::MnLive)
+            }
+            _ => {
+                for (title, desc, hit) in [
+                    ("Lumen notifications", "Posts a sample from a few apps", Hit::MnTest),
+                    ("As Discord", "Real Windows toast, no sound: the Discord app plays its own", Hit::MnTestApp(0)),
+                    ("As Telegram", "Real Windows toast, no sound: the Telegram app plays its own", Hit::MnTestApp(1)),
+                    ("As another app", "Real Windows toast with the native Windows sound", Hit::MnTestApp(2)),
+                ] {
+                    self.card(y, CARD_H, Some(('\u{E9D5}', None)), title, desc);
+                    self.button(RIGHT, y + CARD_H / 2.0, "Send", hit);
+                    y += CARD_STEP;
+                }
+                y
+            }
         }
-        self.card(y, 68.0, Some(('\u{E7FC}', None)), "Over fullscreen", "Keep showing while a fullscreen app or game is in front");
-        self.toggle(right, y + 34.0, mn.over_fullscreen, Hit::MnFullscreen, true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E7FC}', None)), "Respect Focus mode", "Hold notifications while Windows Focus / Do not disturb is on");
-        self.toggle(right, y + 34.0, mn.respect_focus, Hit::MnFocus, true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E7FC}', None)), "Hide Windows notifications", "Turns every Windows toast off (all apps, Defender too) while this module is on");
-        self.toggle(right, y + 34.0, mn.block_windows, Hit::MnBlockWin, true);
-        y += 72.0;
-        y += 20.0;
-
-        y = self.section("Layout", y);
-        self.card(y, 68.0, Some(('\u{E7C9}', None)), "Corner", "Which screen corner the stack grows from");
-        let corners: [(&'static str, &str); 4] = [("tl", "Top left"), ("tr", "Top right"), ("bl", "Bottom left"), ("br", "Bottom right")];
-        let opts: Vec<(&str, Hit)> = corners.iter().map(|(id, n)| (*n, Hit::MnCorner(id))).collect();
-        let sel = corners.iter().position(|(id, _)| *id == mn.corner).unwrap_or(1);
-        self.segmented(right, y + 34.0, &opts, sel);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E7F4}', None)), "Screen", "Which monitor shows the stack when you have several");
-        let opts = [("Under cursor", Hit::MnMonitor("cursor")), ("Active window", Hit::MnMonitor("active")), ("Primary", Hit::MnMonitor("primary"))];
-        let sel = match mn.monitor.as_str() { "active" => 1, "primary" => 2, _ => 0 };
-        self.segmented(right, y + 34.0, &opts, sel);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E8FD}', None)), "Style", "Stack piles them up and fans out on hover; Tile lists them all");
-        let opts = [("Stack", Hit::MnMode("stack")), ("Tile", Hit::MnMode("tile"))];
-        self.segmented(right, y + 34.0, &opts, if mn.mode == "tile" { 1 } else { 0 });
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E8CB}', None)), "Order", "Which notification sits at the corner");
-        let opts = [("Newest first", Hit::MnOrder("new")), ("Oldest first", Hit::MnOrder("old"))];
-        self.segmented(right, y + 34.0, &opts, if mn.order == "old" { 1 } else { 0 });
-        y += 72.0;
-        let rows: [(char, &str, &str, Slider); 7] = [
-            ('\u{E8FD}', "Shown at once", "More than this collapses into a +N pill", Slider::MnMax),
-            ('\u{E916}', "Stay time", "Seconds before a card goes away; 0 keeps it until clicked", Slider::MnTimeout),
-            ('\u{E740}', "Width", "Width of each card", Slider::MnWidth),
-            ('\u{E8A0}', "Gap", "Space between cards when tiled or fanned out", Slider::MnGap),
-            ('\u{E7B3}', "Screen margin", "Distance from the screen edge", Slider::MnMargin),
-            ('\u{E71A}', "Corner radius", "Roundness of each card", Slider::MnRadius),
-            ('\u{E8B9}', "Icon size", "Size of the app icon or chat avatar on each card", Slider::MnIcon),
-        ];
-        for (g, t, d, s) in rows {
-            self.card(y, 68.0, Some((g, None)), t, d);
-            let v = self.slider_label(s);
-            self.slider(RIGHT - 366.0, y + 34.0, 300.0, s, None);
-            self.canvas.text(&v, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-            y += 72.0;
-        }
-        self.card(y, 68.0, Some(('\u{E7C9}', None)), "Icon background", "Tinted square behind the icon; off shows the bare icon or avatar");
-        self.toggle(right, y + 34.0, mn.icon_bg, Hit::MnIconBg, true);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E8D2}', None)), "Letter icon", "When an app has no icon or picture, show its first letter; off shows no icon");
-        self.toggle(right, y + 34.0, mn.letter_icon, Hit::MnLetter, true);
-        y += 72.0;
-        y += 20.0;
-
-        y = self.section("Glass", y);
-        let rows: [(char, &str, &str, Slider); 3] = [
-            ('\u{E727}', "Blur", "How much the screen behind a card is blurred; 0 is a flat tint", Slider::MnBlur),
-            ('\u{E790}', "Colour boost", "Saturation of the blurred backdrop", Slider::MnSat),
-            ('\u{E793}', "Tint amount", "How much dark tint covers the glass", Slider::MnTint),
-        ];
-        for (g, t, d, s) in rows {
-            self.card(y, 68.0, Some((g, None)), t, d);
-            let v = self.slider_label(s);
-            self.slider(RIGHT - 366.0, y + 34.0, 300.0, s, None);
-            self.canvas.text(&v, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-            y += 72.0;
-        }
-        self.card(y, 68.0, Some(('\u{E895}', None)), "Live backdrop", "Keeps the blur following what is behind the cards (uses a little more CPU)");
-        self.toggle(right, y + 34.0, mn.live_blur, Hit::MnLive, true);
-        y += 72.0;
-        y - 4.0
     }
 
-    fn page_launcher(&mut self, mut y: f32) -> f32 {
-        let right = RIGHT;
-        y = self.section("Launcher", y);
-        self.card(y, 68.0, Some(('\u{E721}', None)), "Launcher", "Turn the launcher on or off");
-        self.toggle(right, y + 34.0, self.cfg.modules.launcher, Hit::Module("launcher"), true);
-        y += 72.0;
-
-        let status = if self.recording {
-            "Press the new shortcut, or Esc to cancel".to_string()
-        } else if !self.cfg.modules.launcher {
-            "Launcher is off".into()
-        } else if self.status.hotkey_ok {
-            "Active".into()
+    /// Card with a click-to-record shortcut field; returns the y below it.
+    fn shortcut_card(&mut self, y: f32, glyph: char, title: &str, status: &str, ok: bool, id: &'static str) -> f32 {
+        let recording = self.recording == Some(id);
+        let (status, status_color) = if recording {
+            (if id == "launcher" { "Press the new shortcut, or Esc to cancel" } else { "Press the new shortcut, Backspace to clear, Esc to cancel" }, white(0.7))
+        } else if ok {
+            (status, rgba(0.42, 0.85, 0.55, 1.0))
         } else {
-            "In use by another app (PowerToys Run?). Lumen takes it as soon as it's free".into()
+            (status, rgba(0.98, 0.7, 0.35, 1.0))
         };
-        self.card(y, 76.0, Some(('\u{E765}', None)), "", "");
-        let status_color = if self.recording {
-            white(0.7)
-        } else if self.status.hotkey_ok || !self.cfg.modules.launcher {
-            rgba(0.42, 0.85, 0.55, 1.0)
+        self.card(y, 76.0, Some((glyph, None)), "", "");
+        self.canvas.text(title, Rect::new(CONTENT_X + 56.0, y + 14.0, 300.0, 22.0), Font::Text, 14.0, 400, white(0.95), Align::Left);
+        self.canvas.text(status, Rect::new(CONTENT_X + 56.0, y + 38.0, 420.0, 20.0), Font::Text, 12.0, 400, status_color, Align::Left);
+        let combo = self.hotkey_mut(id).clone();
+        let keys: Vec<String> = if recording {
+            vec!["…".into()]
+        } else if combo.is_empty() {
+            vec!["Not set".into()]
         } else {
-            rgba(0.98, 0.7, 0.35, 1.0)
+            combo.split('+').map(|s| s.trim().to_string()).collect()
         };
-        self.canvas.text("Shortcut", Rect::new(CONTENT_X + 56.0, y + 14.0, 300.0, 22.0), Font::Text, 14.0, 400, white(0.95), Align::Left);
-        self.canvas.text(&status, Rect::new(CONTENT_X + 56.0, y + 38.0, 420.0, 20.0), Font::Text, 12.0, 400, status_color, Align::Left);
-        let keys: Vec<String> = if self.recording { vec!["…".into()] } else { self.cfg.launcher.hotkey.split('+').map(|s| s.trim().to_string()).collect() };
         let widths: Vec<f32> = keys.iter().map(|k| self.canvas.measure(k, Font::Text, 12.5, 600) + 20.0).collect();
         let total: f32 = widths.iter().sum::<f32>() + 6.0 * (keys.len() as f32 - 1.0) + 24.0;
-        let field = Rect::new(right - total, y + 20.0, total, 36.0);
-        let active = self.recording || self.hover == Some(Hit::Hotkey);
-        self.canvas.fill(field, 6.0, white(if active { 0.08 } else { 0.04 }));
-        self.canvas.stroke(field, 6.0, 1.0, if self.recording { self.accent() } else { white(0.1) });
+        let field = Rect::new(RIGHT - total, y + 20.0, total, 36.0);
+        let active = recording || self.hover == Some(Hit::Hotkey(id));
+        self.canvas.fill(field, CONTROL_RADIUS, white(if active { 0.08 } else { 0.04 }));
+        self.canvas.stroke(field, CONTROL_RADIUS, 1.0, if recording { self.accent() } else { white(0.1) });
         let mut kx = field.x + 12.0;
         for (k, w) in keys.iter().zip(&widths) {
             let cap = Rect::new(kx, y + 26.0, *w, 24.0);
@@ -1926,59 +1962,68 @@ impl Settings {
             self.canvas.text(k, cap, Font::Text, 12.5, 600, white(0.95), Align::Center);
             kx += w + 6.0;
         }
-        self.regions.push((field, Hit::Hotkey));
-        y += 80.0;
+        self.regions.push((field, Hit::Hotkey(id)));
+        y + 82.0
+    }
 
-        self.card(y, 68.0, Some(('\u{E8FD}', None)), "Results shown", "How many rows the launcher shows at once");
+    fn page_launcher(&mut self, y: f32) -> f32 {
+        match self.tab() {
+            0 => self.launcher_general(y),
+            1 => self.launcher_look(y),
+            2 => self.launcher_web(y),
+            _ => self.launcher_plugins(y),
+        }
+    }
+
+    fn launcher_general(&mut self, mut y: f32) -> f32 {
+        y = self.toggle_card(y, '\u{E721}', "Launcher", "Turn the launcher on or off", self.cfg.modules.launcher, Hit::Module("launcher"));
+        let (status, ok) = if !self.cfg.modules.launcher {
+            ("Launcher is off", true)
+        } else if self.status.hotkey_ok {
+            ("Active", true)
+        } else {
+            ("In use by another app (PowerToys Run?). Lumen takes it as soon as it's free", false)
+        };
+        y = self.shortcut_card(y, '\u{E765}', "Shortcut", status, ok, "launcher");
+        self.toggle_card(y, '\u{E7FC}', "Ignore shortcut in fullscreen", "Don't open over games and presentations", self.cfg.launcher.ignore_in_fullscreen, Hit::Fullscreen)
+    }
+
+    fn launcher_look(&mut self, mut y: f32) -> f32 {
+        let right = RIGHT;
+        self.card(y, CARD_H, Some(('\u{E8FD}', None)), "Results shown", "How many rows the launcher shows at once");
         let plus = Rect::new(right - 32.0, y + 18.0, 32.0, 32.0);
         let minus = Rect::new(right - 32.0 - 44.0 - 32.0, y + 18.0, 32.0, 32.0);
         for (r, g, hit) in [(minus, '\u{E738}', Hit::MaxMinus), (plus, '\u{E710}', Hit::MaxPlus)] {
             let hov = self.hover.as_ref() == Some(&hit);
-            self.canvas.fill(r, 5.0, white(if hov { 0.1 } else { 0.06 }));
+            self.canvas.fill(r, CONTROL_RADIUS, white(if hov { 0.135 } else { 0.09 }));
             self.canvas.glyph(g, r, 11.0, white(0.9));
             self.regions.push((r, hit));
         }
         let n = self.cfg.launcher.max_results.to_string();
         self.canvas.text(&n, Rect::new(minus.x + 32.0, y, 44.0, 68.0), Font::Text, 15.0, 600, white(0.95), Align::Center);
-        y += 72.0;
+        y += CARD_STEP;
 
-        self.card(y, 68.0, Some(('\u{E740}', None)), "Size", "Scales the whole launcher, text and icons");
-        let v = self.slider_label(Slider::LauncherScale);
-        self.slider(RIGHT - 356.0, y + 34.0, 300.0, Slider::LauncherScale, None);
-        self.canvas.text(&v, Rect::new(RIGHT - 48.0, y + 16.0, 48.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0;
+        y = self.slider_card(y, '\u{E740}', "Size", "Scales the whole launcher, text and icons", Slider::LauncherScale);
+        let animation = self.cfg.launcher.animation.clone();
+        let styles = [("none", "None"), ("fade", "Fade"), ("slide_up", "Slide up"), ("slide_down", "Slide down"), ("zoom", "Zoom")];
+        y = self.choice_card(y, '\u{E7AC}', "Animation", "How it appears and disappears", &styles, &animation, Hit::Animation);
+        self.slider_card(y, '\u{E916}', "Animation speed", "Shorter is snappier; 0 turns the animation off", Slider::AnimSpeed)
+    }
 
-        self.card(y, 68.0, Some(('\u{E7AC}', None)), "Animation", "How the launcher appears and disappears");
-        let styles: [(&'static str, &str); 5] = [("none", "None"), ("fade", "Fade"), ("slide_up", "Slide up"), ("slide_down", "Slide down"), ("zoom", "Zoom")];
-        let opts: Vec<(&str, Hit)> = styles.iter().map(|(id, name)| (*name, Hit::Animation(id))).collect();
-        let sel = styles.iter().position(|(id, _)| *id == self.cfg.launcher.animation).unwrap_or(1);
-        self.segmented(right, y + 34.0, &opts, sel);
-        y += 72.0;
-        self.card(y, 68.0, Some(('\u{E916}', None)), "Animation speed", "Shorter is snappier; 0 turns the animation off");
-        let v = self.slider_label(Slider::AnimSpeed);
-        self.slider(RIGHT - 366.0, y + 34.0, 300.0, Slider::AnimSpeed, None);
-        self.canvas.text(&v, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
-        y += 72.0;
+    fn launcher_web(&mut self, mut y: f32) -> f32 {
+        y = self.toggle_card(y, '\u{E774}', "Search the web", "Last result for anything you type; opens your default browser", self.cfg.launcher.web_fallback, Hit::WebFallback);
+        let current = self.cfg.launcher.search_engine.clone();
+        let note = if current == "custom" { "Using the custom address from your settings file" } else { "Which site the search opens" };
+        let engines: Vec<(&'static str, &str)> = crate::config::ENGINES.iter().take(4).map(|(id, name, _)| (*id, *name)).collect();
+        self.choice_card(y, '\u{E721}', "Search engine", note, &engines, &current, Hit::Engine)
+    }
 
-        self.card(y, 68.0, Some(('\u{E774}', None)), "Search the web", "Last result for anything you type; opens your default browser");
-        self.toggle(right, y + 34.0, self.cfg.launcher.web_fallback, Hit::WebFallback, true);
-        y += 72.0;
-        let engine_note = if self.cfg.launcher.search_engine == "custom" { "Using the custom address from your settings file" } else { "Which site the search opens" };
-        self.card(y, 68.0, Some(('\u{E721}', None)), "Search engine", engine_note);
-        let mut opts: Vec<(&str, Hit)> = crate::config::ENGINES.iter().map(|(id, name, _)| (*name, Hit::Engine(id))).collect();
-        opts.truncate(4);
-        let sel = crate::config::ENGINES.iter().position(|(id, _, _)| *id == self.cfg.launcher.search_engine).unwrap_or(usize::MAX);
-        self.segmented(right, y + 34.0, &opts, sel);
-        y += 72.0;
-
-        self.card(y, 68.0, Some(('\u{E7FC}', None)), "Ignore shortcut in fullscreen", "Don't open over games and presentations");
-        self.toggle(right, y + 34.0, self.cfg.launcher.ignore_in_fullscreen, Hit::Fullscreen, true);
-        y += 72.0 + 20.0;
-
+    fn launcher_plugins(&mut self, mut y: f32) -> f32 {
+        let right = RIGHT;
         y = self.section("Plugins", y);
-        self.canvas.text("Keyword", Rect::new(right - 300.0, y - 30.0, 80.0, 24.0), Font::Text, 11.5, 400, white(0.5), Align::Center);
-        self.canvas.text("Without keyword", Rect::new(right - 200.0, y - 30.0, 110.0, 24.0), Font::Text, 11.5, 400, white(0.5), Align::Center);
-        self.canvas.text("On", Rect::new(right - 50.0, y - 30.0, 50.0, 24.0), Font::Text, 11.5, 400, white(0.5), Align::Center);
+        self.canvas.text("Keyword", Rect::new(right - 300.0, y - 30.0, 80.0, 24.0), Font::Text, 11.5, 400, white(0.6), Align::Center);
+        self.canvas.text("Without keyword", Rect::new(right - 200.0, y - 30.0, 110.0, 24.0), Font::Text, 11.5, 400, white(0.6), Align::Center);
+        self.canvas.text("On", Rect::new(right - 51.0, y - 30.0, 50.0, 24.0), Font::Text, 11.5, 400, white(0.6), Align::Center);
         for (id, _, _) in PLUGIN_DEFAULTS {
             let Some(p) = self.cfg.launcher.plugins.get(*id).cloned() else { continue };
             let (kind, name, desc) = plugin_info(id);
@@ -1989,7 +2034,7 @@ impl Settings {
             let editing = self.editing.as_deref() == Some(*id);
             let hit = Hit::Keyword(id.to_string());
             let hov = self.hover.as_ref() == Some(&hit);
-            self.canvas.fill(kr, 5.0, white(if editing { 0.1 } else if hov { 0.07 } else { 0.05 }));
+            self.canvas.fill(kr, 8.0, white(if editing { 0.1 } else if hov { 0.07 } else { 0.05 }));
             if editing {
                 self.canvas.fill(Rect::new(kr.x + 1.0, kr.y + kr.h - 2.0, kr.w - 2.0, 2.0), 1.0, self.accent());
                 let text = self.editor.text();
@@ -2007,7 +2052,7 @@ impl Settings {
                     self.canvas.fill(Rect::new(cx, kr.y + 7.0, 1.2, kr.h - 14.0), 0.0, white(0.95));
                 }
             } else {
-                self.canvas.stroke(kr, 5.0, 1.0, white(0.08));
+                self.canvas.stroke(kr, 8.0, 1.0, white(0.08));
                 let (t, col) = if p.keyword.is_empty() { ("none", white(0.35)) } else { (p.keyword.as_str(), white(0.95)) };
                 self.canvas.text(t, kr, Font::Text, 13.0, 400, col, Align::Center);
             }
@@ -2015,29 +2060,31 @@ impl Settings {
 
             self.toggle(right - 125.0, cy, p.global, Hit::PluginGlobal(id.to_string()), false);
             self.toggle(right - 5.0, cy, p.enabled, Hit::PluginEnabled(id.to_string()), false);
-            y += 68.0;
+            y += 70.0;
         }
         y
     }
 
-    fn page_taskbar(&mut self, mut y: f32) -> f32 {
-        y = self.section("Clear taskbar", y);
+    fn page_taskbar(&mut self, y: f32) -> f32 {
+        if self.tab() == 0 { self.taskbar_general(y) } else { self.taskbar_looks(y) }
+    }
+
+    fn taskbar_general(&mut self, mut y: f32) -> f32 {
         let status = self.status.taskbar.clone();
-        self.card(y, 68.0, Some(('\u{E7C4}', None)), "Clear taskbar", &status);
-        self.toggle(RIGHT, y + 34.0, self.cfg.modules.taskbar, Hit::Module("taskbar"), true);
-        y += 72.0;
+        y = self.toggle_card(y, '\u{E7C4}', "Clear taskbar", &status, self.cfg.modules.taskbar, Hit::Module("taskbar"));
         if self.status.translucenttb {
             self.card(y, 68.0, Some(('\u{E7BA}', None)), "TranslucentTB is running", "Both styling the taskbar at once fight each other");
             self.button(RIGHT, y + 34.0, "Quit TranslucentTB", Hit::QuitTtb);
-            y += 72.0;
+            y += CARD_STEP;
         }
         // Undo: always visible, so the taskbar can be put back no matter what.
         self.card(y, 68.0, Some(('\u{E7A7}', None)), "Restore normal taskbar", "Turns this off and puts back Windows' own look");
         let x = self.button(RIGHT, y + 34.0, "Restore", Hit::RestoreTaskbar);
         self.button(x - 8.0, y + 34.0, "Restart Explorer", Hit::RestartExplorer);
-        y += 72.0;
-        y += 20.0;
-        y = self.section("Looks", y);
+        y + CARD_STEP
+    }
+
+    fn taskbar_looks(&mut self, mut y: f32) -> f32 {
         let modes: Vec<(&'static str, &'static str)> = MODES.to_vec();
         for &(sit, title, desc) in SITUATIONS {
             let look = self.look(sit).clone();
@@ -2066,20 +2113,19 @@ impl Settings {
                 let lights: Vec<Color> = (0..=4).map(|i| { let c = theme::hsv(h, 0.65, i as f32 * 0.25); rgba(c[0], c[1], c[2], 1.0) }).collect();
                 self.slider_row(y + 158.0, "Brightness", Slider::TbLight(sit), Some(&lights));
             }
-            y += h + 4.0;
+            y += h + 6.0;
         }
-        y + 4.0
+        y
     }
 
     fn page_about(&mut self, mut y: f32) -> f32 {
-        y = self.section("Lumen", y);
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         let r = self.card(y, 68.0, Some(('\u{E946}', None)), "Lumen", &version);
         self.button(r.x + r.w - 16.0, r.y + r.h / 2.0, "Check for updates", Hit::CheckUpdate);
-        y += 72.0;
+        y += CARD_STEP;
         let apps = format!("{} apps indexed for the launcher", self.status.apps);
         self.card(y, 68.0, Some(('\u{E71D}', None)), "App index", &apps);
-        y += 72.0;
+        y += CARD_STEP;
         self.card(y, 68.0, Some(('\u{E8D7}', None)), "License", "Apache License 2.0");
         y + 68.0
     }
@@ -2159,15 +2205,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-/// For `--settings-snapshot`: draws `page` into a bitmap without showing a window.
-pub fn snapshot(cfg: &Config, status: Status, page: Page) -> Option<(u32, u32, Vec<u8>)> {
+/// For `--settings-snapshot`: draws one tab of `page` into a bitmap without showing a window.
+pub fn snapshot(cfg: &Config, status: Status, page: Page, tab: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let mut s = Settings::new(HWND::default(), cfg, status, 1.25, false);
+    s.closed = true;
+    s.page = page;
+    s.tabs[page as usize] = tab.min(page.tabs().len().saturating_sub(1));
+    s.refresh_library();
+    render(&mut s)
+}
+
+/// Draws the window's current state into a 32-bit bitmap at 125%.
+fn render(s: &mut Settings) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Direct2D::Common::*;
     use windows::Win32::Graphics::Direct2D::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-    let mut s = Settings::new(HWND::default(), cfg, status, 1.25, false);
-    s.page = page;
-    s.closed = true;
-    s.refresh_library();
     let (w, h) = ((W * 1.25) as u32, (H * 1.25) as u32);
     unsafe {
         let dc = CreateCompatibleDC(None);
@@ -2228,4 +2280,180 @@ unsafe fn pick_package(owner: HWND) -> Option<String> {
     let out = p.to_string().ok();
     CoTaskMemFree(Some(p.0 as _));
     out
+}
+
+/// Name of a key a shortcut can end in, as `app::parse_hotkey` reads it.
+fn key_name(key: VIRTUAL_KEY) -> Option<String> {
+    Some(match key {
+        VK_SPACE => "Space".into(),
+        VK_RETURN => "Enter".into(),
+        VK_TAB => "Tab".into(),
+        VK_UP => "Up".into(),
+        VK_DOWN => "Down".into(),
+        VK_LEFT => "Left".into(),
+        VK_RIGHT => "Right".into(),
+        VK_PRIOR => "PageUp".into(),
+        VK_NEXT => "PageDown".into(),
+        k if (VK_F1.0..=VK_F24.0).contains(&k.0) => format!("F{}", k.0 - VK_F1.0 + 1),
+        k if (b'A' as u16..=b'Z' as u16).contains(&k.0) || (b'0' as u16..=b'9' as u16).contains(&k.0) => (k.0 as u8 as char).to_string(),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn every_recordable_key_parses_back() {
+        let mut seen = 0;
+        for vk in 0..=255u16 {
+            let Some(name) = key_name(VIRTUAL_KEY(vk)) else { continue };
+            let (mods, key) = crate::app::parse_hotkey(&format!("Ctrl+Alt+{name}")).unwrap_or_else(|| panic!("{name} does not parse"));
+            assert_eq!(key, vk as u32, "{name}");
+            assert_eq!(mods, MOD_CONTROL | MOD_ALT);
+            seen += 1;
+        }
+        assert_eq!(seen, 26 + 10 + 24 + 9);
+    }
+
+    #[test]
+    fn default_mic_shortcuts_are_valid_or_unset() {
+        let c = crate::config::IslandConfig::default();
+        assert!(crate::app::parse_hotkey(&c.mic_mute_hotkey).is_some());
+        assert!(c.mic_up_hotkey.is_empty() && c.mic_down_hotkey.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    fn window() -> Settings {
+        let mut cfg = Config::default();
+        let skin = r"Demo\Clock\Clock.ini";
+        cfg.set_skin_enabled(skin, true);
+        for look in [Sit::Desktop, Sit::Maximized, Sit::Start, Sit::TaskView] {
+            let mut s = Settings::new(HWND::default(), &cfg, Status::default(), 1.0, false);
+            s.closed = true;
+            s.look_mut(look).mode = "tinted".into();
+            cfg = s.cfg.clone();
+        }
+        let status = Status { translucenttb: true, ..Default::default() };
+        let mut s = Settings::new(HWND::default(), &cfg, status, 1.0, false);
+        s.closed = true;
+        s.selected = Some(skin.into());
+        s.tree = vec![crate::rainmeter::Node::Dir {
+            name: "Demo".into(),
+            path: "Demo".into(),
+            children: vec![crate::rainmeter::Node::Skin { name: "Clock".into(), rel: skin.into() }],
+        }];
+        s.expanded.insert("Demo".into());
+        s
+    }
+
+    /// Everything clickable on the open tab, found by scrolling through all of it.
+    fn hits(s: &mut Settings) -> String {
+        let mut out = String::new();
+        s.scroll = 0.0;
+        s.scroll_target = 0.0;
+        loop {
+            render(s).expect("renders");
+            for (_, h) in &s.regions {
+                out += &format!("{h:?}\n");
+            }
+            let max = (s.content_h - (H - s.header_h())).max(0.0);
+            if s.scroll >= max {
+                return out;
+            }
+            s.scroll = (s.scroll + 200.0).min(max);
+            s.scroll_target = s.scroll;
+        }
+    }
+
+    #[test]
+    fn every_setting_is_on_some_tab() {
+        let mut s = window();
+        let mut all = String::new();
+        for (page, _, _) in PAGES {
+            for tab in 0..page.tabs().len().max(1) {
+                s.show(*page, tab);
+                all += &hits(&mut s);
+            }
+        }
+        let expected = "Autostart PauseInFullscreen OpenLog OpenConfig CheckUpdate \
+            Module(\"clock\") Module(\"launcher\") Module(\"island\") Module(\"macnotif\") Module(\"taskbar\") \
+            Theme( Backdrop( Slider(TintHue Slider(TintLight Slider(Strength \
+            OpenSkins RefreshSkins ImportSkin Expand( SkinToggle( SelectSkin( MoveClock ResetClock ReloadSkin SkinGrid SkinWeb \
+            Slider(ClockSize Slider(ClockOpacity Slider(ClockHue Slider(ClockSat ClockColor( Hour( \
+            Hotkey(\"launcher\") Fullscreen MaxMinus MaxPlus Slider(LauncherScale Slider(AnimSpeed Animation( WebFallback Engine( \
+            PluginEnabled( PluginGlobal( Keyword( \
+            IslandSide( Slider(IslandScale IslandPaste IslandNudge Slider(IslandNudgeMs Slider(IslandCards Slider(IslandHistory \
+            IslandFeat(\"tools\") IslandFeat(\"images\") IslandFeat(\"media\") IslandFeat(\"mic\") IslandFeat(\"launch\") IslandFeat(\"system\") IslandFeat(\"shelf\") \
+            Hotkey(\"mic_mute\") Hotkey(\"mic_up\") Hotkey(\"mic_down\") IslandAnim( Slider(IslandAnimMs \
+            IslandPreset( IslandTint( IslandFont( IslandTabs( IslandTabIcons IslandCoverColors IslandBg( IslandGrain IslandSheen \
+            Slider(IslandOpacity Slider(IslandBlur Slider(IslandSat Slider(IslandEdge Slider(IslandRadius Slider(IslandFontSize Slider(IslandHue \
+            MnTest MnTestApp(0) MnTestApp(1) MnTestApp(2) MnFullscreen MnFocus MnBlockWin MnCorner( MnMonitor( MnMode( MnOrder( \
+            Slider(MnMax Slider(MnTimeout Slider(MnWidth Slider(MnGap Slider(MnMargin Slider(MnRadius Slider(MnIcon MnIconBg MnLetter \
+            Slider(MnBlur Slider(MnSat Slider(MnTint MnLive \
+            QuitTtb RestoreTaskbar RestartExplorer TbMode( TbColor( Slider(TbOpacity( Slider(TbHue( Slider(TbLight(";
+        let missing: Vec<&str> = expected.split_whitespace().filter(|e| !all.lines().any(|h| h.starts_with(e))).collect();
+        assert!(missing.is_empty(), "not reachable: {missing:?}");
+    }
+
+    #[test]
+    fn a_page_reopens_on_its_last_tab_scrolled_to_the_top() {
+        let mut s = window();
+        s.click(Hit::Nav(Page::Island), 0.0);
+        s.click(Hit::Tab(4), 0.0);
+        s.scroll_target = 80.0;
+        s.click(Hit::Nav(Page::Launcher), 0.0);
+        assert_eq!((s.page, s.tab(), s.scroll_target), (Page::Launcher, 0, 0.0));
+        s.click(Hit::Nav(Page::Island), 0.0);
+        assert_eq!((s.page, s.tab()), (Page::Island, 4));
+    }
+
+    #[test]
+    fn tabs_fit_on_one_row() {
+        let mut s = window();
+        for (page, _, _) in PAGES {
+            s.show(*page, 0);
+            render(&mut s).expect("renders");
+            for (r, h) in &s.regions {
+                assert!(!matches!(h, Hit::Tab(_)) || r.x + r.w <= W - 16.0, "{page:?} {h:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrolled_content_never_covers_the_tabs() {
+        let mut s = window();
+        for (page, _, _) in PAGES {
+            for tab in 0..page.tabs().len() {
+                s.show(*page, tab);
+                render(&mut s).expect("renders");
+                let max = (s.content_h - (H - s.header_h())).max(0.0);
+                let mut at = 0.0;
+                while at <= max {
+                    s.scroll = at;
+                    s.scroll_target = at;
+                    render(&mut s).expect("renders");
+                    let tabs = PAGES.len()..PAGES.len() + page.tabs().len();
+                    for (i, (r, _)) in s.regions[tabs].iter().enumerate() {
+                        for y in [r.y + 1.0, r.y + r.h - 1.0] {
+                            assert_eq!(s.hit_at(r.x + r.w / 2.0, y), Some(Hit::Tab(i)), "{page:?} scrolled {at}");
+                        }
+                    }
+                    at += 13.0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pages_are_indexed_in_sidebar_order() {
+        for (i, (page, _, _)) in PAGES.iter().enumerate() {
+            assert_eq!(*page as usize, i);
+        }
+    }
 }
