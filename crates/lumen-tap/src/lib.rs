@@ -6,6 +6,9 @@
 //! sets their fill. Lumen controls it through a message-only window:
 //! `WM_APP+1` with wParam = ARGB colour applies it; `WM_APP+2` restores Windows' own look.
 //!
+//! Loaded into the Start menu's or the notification center's process, it does the same for
+//! their backgrounds; there lParam picks 0 = solid fill, 1 = blur, 2 = acrylic.
+//!
 //! Getting in: Lumen sets a temporary window hook on the taskbar's thread, which makes
 //! Windows load this DLL into Explorer. `DllMain` then starts a thread that calls
 //! `InitializeXamlDiagnosticsEx` from inside Explorer (the same approach TranslucentTB
@@ -34,6 +37,14 @@ pub const CLSID_TAP: GUID = GUID::from_u128(0x5a8d2e3c_7b41_4f0e_9c6a_1d2b3e4f5a
 
 const WM_LUMEN_APPLY: u32 = WM_APP + 1;
 const WM_LUMEN_RESTORE: u32 = WM_APP + 2;
+
+const SOLID: u64 = 0;
+const BLUR: u64 = 1;
+const ACRYLIC: u64 = 2;
+
+fn desired(argb: u64, kind: u64) -> u64 {
+    (kind << 33) | (1 << 32) | (argb & 0xFFFF_FFFF)
+}
 
 // ---- XAML diagnostics interfaces (from xamlOM.h; not in the windows crate) -------------
 
@@ -142,6 +153,101 @@ unsafe trait ISolidColorBrushFactory: IUnknown {
     fn CreateInstanceWithColor(&self, color: UiColor, value: *mut *mut c_void) -> HRESULT;
 }
 
+/// Windows.UI.Xaml.Controls.IBorder, up to Background.
+#[interface("797c4539-45bd-4633-a044-bfb02ef5170f")]
+unsafe trait IBorder: IUnknown {
+    fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    fn get_BorderBrush(&self, value: *mut *mut c_void) -> HRESULT;
+    fn put_BorderBrush(&self, value: *mut c_void) -> HRESULT;
+    fn get_BorderThickness(&self, value: *mut c_void) -> HRESULT;
+    /// Never called: it only holds its place in the table.
+    fn put_BorderThickness(&self, value: *const c_void) -> HRESULT;
+    fn get_Background(&self, value: *mut *mut c_void) -> HRESULT;
+    fn put_Background(&self, value: *mut c_void) -> HRESULT;
+}
+
+/// Windows.UI.Xaml.Controls.IPanel, up to Background.
+#[interface("a50a4bbd-8361-469c-90da-e9a40c7474df")]
+unsafe trait IPanel: IUnknown {
+    fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    fn get_Children(&self, value: *mut *mut c_void) -> HRESULT;
+    fn get_Background(&self, value: *mut *mut c_void) -> HRESULT;
+    fn put_Background(&self, value: *mut c_void) -> HRESULT;
+}
+
+/// Windows.UI.Xaml.Markup.IXamlReaderStatics, for building an AcrylicBrush.
+#[interface("9891c6bd-534f-4955-b85a-8a8dc0dca602")]
+unsafe trait IXamlReaderStatics: IUnknown {
+    fn GetIids(&self, count: *mut u32, iids: *mut *mut GUID) -> HRESULT;
+    fn GetRuntimeClassName(&self, name: *mut *mut c_void) -> HRESULT;
+    fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+    fn Load(&self, xaml: *mut c_void, value: *mut *mut c_void) -> HRESULT;
+}
+
+// ---- Which program this is ---------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Host {
+    Taskbar,
+    Start,
+    Notifications,
+}
+
+impl Host {
+    fn of(exe: &str) -> Option<Self> {
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
+        match name.as_str() {
+            "explorer.exe" => Some(Self::Taskbar),
+            "startmenuexperiencehost.exe" => Some(Self::Start),
+            "shellexperiencehost.exe" => Some(Self::Notifications),
+            _ => None,
+        }
+    }
+
+    fn class(self) -> PCWSTR {
+        match self {
+            Self::Taskbar => w!("LumenTapWnd"),
+            Self::Start => w!("LumenTapStart"),
+            Self::Notifications => w!("LumenTapShell"),
+        }
+    }
+
+    /// Which background of this host an element is, going by its type and name.
+    fn part(self, ty: &str, name: &str) -> Option<Part> {
+        match self {
+            Self::Taskbar if ty.ends_with("Rectangle") => match name {
+                "BackgroundFill" => Some(Part::Fill),
+                "BackgroundStroke" => Some(Part::Stroke),
+                _ => None,
+            },
+            Self::Start if ty.ends_with("Border") => matches!(name, "AcrylicBorder" | "AcrylicOverlay").then_some(Part::Border),
+            Self::Notifications if ty.ends_with("Grid") => matches!(name, "NotificationCenterGrid" | "CalendarCenterGrid").then_some(Part::Panel),
+            _ => None,
+        }
+    }
+}
+
+/// A background Lumen paints, by the property that holds its brush.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    /// A shape's fill.
+    Fill,
+    /// The taskbar's top line, hidden while Lumen styles the taskbar.
+    Stroke,
+    Border,
+    Panel,
+}
+
+static HOST: OnceLock<Host> = OnceLock::new();
+
+fn host() -> Host {
+    *HOST.get_or_init(|| std::env::current_exe().ok().and_then(|p| Host::of(&p.to_string_lossy())).unwrap_or(Host::Taskbar))
+}
+
 // ---- State ------------------------------------------------------------------------
 
 /// The XAML diagnostics service. Its methods may be called from any thread.
@@ -161,7 +267,7 @@ unsafe impl Send for Originals {}
 static DIAG: OnceLock<Diag> = OnceLock::new();
 static ORIGINALS: LazyLock<Mutex<Originals>> = LazyLock::new(|| Mutex::new(Originals(HashMap::new())));
 static SERVICE: OnceLock<Service> = OnceLock::new();
-/// Desired look: bit 32 set = Lumen's colour active, low 32 bits = ARGB.
+/// Desired look: bit 32 set = Lumen's colour active, bits 33-34 = kind, low 32 bits = ARGB.
 static DESIRED: AtomicU64 = AtomicU64::new(0);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
@@ -169,8 +275,8 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 struct Tree {
     parents: HashMap<u64, u64>,
     types: HashMap<u64, String>,
-    /// Background rectangles inside a taskbar frame: handle -> is the stroke (top line).
-    targets: HashMap<u64, bool>,
+    /// The backgrounds Lumen paints.
+    targets: HashMap<u64, Part>,
 }
 
 // XAML calls back on whichever thread Explorer uses and Lumen's commands arrive on the
@@ -244,9 +350,58 @@ unsafe fn solid_brush(color: UiColor) -> Option<IBrush> {
     windows::core::IUnknown::from_raw(raw).cast::<IBrush>().ok()
 }
 
-/// Sets (or restores) the fill of one background rectangle by changing the real XAML
-/// object, the way TranslucentTB does. Must run on the XAML UI thread.
-fn style(handle: u64, stroke: bool) -> bool {
+/// An AcrylicBrush showing what is behind the window, as XAML. Blur is the same brush with
+/// next to no tint.
+fn acrylic_xaml(argb: u32, kind: u64) -> String {
+    let rgb = argb & 0x00FF_FFFF;
+    let opacity = if kind == BLUR { 0.0 } else { f64::from(argb >> 24) / 255.0 };
+    format!(
+        "<AcrylicBrush xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" BackgroundSource=\"HostBackdrop\" TintColor=\"#{rgb:06X}\" TintOpacity=\"{opacity:.2}\" TintLuminosityOpacity=\"{opacity:.2}\" FallbackColor=\"#{rgb:06X}\"/>"
+    )
+}
+
+unsafe fn acrylic_brush(argb: u32, kind: u64) -> Option<IBrush> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::WinRT::RoGetActivationFactory;
+    let reader: IXamlReaderStatics = RoGetActivationFactory(&HSTRING::from("Windows.UI.Xaml.Markup.XamlReader")).ok()?;
+    let xaml = HSTRING::from(acrylic_xaml(argb, kind));
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // An HSTRING is one pointer; Load borrows it for the length of the call.
+    let text: *mut c_void = std::mem::transmute_copy(&xaml);
+    reader.Load(text, &mut raw).ok().ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    windows::core::IUnknown::from_raw(raw).cast::<IBrush>().ok()
+}
+
+/// The element's current brush.
+unsafe fn brush_of(element: &windows::core::IInspectable, part: Part) -> Option<IBrush> {
+    let mut cur: *mut c_void = std::ptr::null_mut();
+    let got = match part {
+        Part::Fill | Part::Stroke => element.cast::<IShape>().ok()?.get_Fill(&mut cur),
+        Part::Border => element.cast::<IBorder>().ok()?.get_Background(&mut cur),
+        Part::Panel => element.cast::<IPanel>().ok()?.get_Background(&mut cur),
+    };
+    if got.is_err() || cur.is_null() {
+        return None;
+    }
+    windows::core::IUnknown::from_raw(cur).cast::<IBrush>().ok()
+}
+
+unsafe fn set_brush(element: &windows::core::IInspectable, part: Part, brush: Option<&IBrush>) -> bool {
+    let ptr = brush.map_or(std::ptr::null_mut(), Interface::as_raw);
+    let done = match part {
+        Part::Fill | Part::Stroke => element.cast::<IShape>().map(|e| e.put_Fill(ptr)),
+        Part::Border => element.cast::<IBorder>().map(|e| e.put_Background(ptr)),
+        Part::Panel => element.cast::<IPanel>().map(|e| e.put_Background(ptr)),
+    };
+    done.is_ok_and(|hr| hr.is_ok())
+}
+
+/// Sets (or restores) one background by changing the real XAML object, the way
+/// TranslucentTB does. Must run on the XAML UI thread.
+fn style(handle: u64, part: Part) -> bool {
     let Some(diag) = DIAG.get() else { return false };
     let desired = DESIRED.load(Ordering::SeqCst);
     unsafe {
@@ -254,47 +409,38 @@ fn style(handle: u64, stroke: bool) -> bool {
         if diag.0.GetIInspectableFromHandle(handle, &mut raw).is_err() || raw.is_null() {
             return false;
         }
-        let inspectable = windows::core::IInspectable::from_raw(raw);
-        let Ok(shape) = inspectable.cast::<IShape>() else {
-            log("element is not a shape");
-            return false;
-        };
+        let element = windows::core::IInspectable::from_raw(raw);
         let mut originals = ORIGINALS.lock().unwrap_or_else(|e| e.into_inner());
         if desired >> 32 == 0 {
             // Restore what Windows had.
-            if let Some(orig) = originals.0.remove(&handle) {
-                let ptr = orig.as_ref().map_or(std::ptr::null_mut(), |b| b.as_raw());
-                let _ = shape.put_Fill(ptr);
-            }
-            return true;
+            let original = originals.0.remove(&handle);
+            drop(originals);
+            return original.is_none_or(|brush| set_brush(&element, part, brush.as_ref()));
         }
-        if !originals.0.contains_key(&handle) {
-            let mut cur: *mut c_void = std::ptr::null_mut();
-            let saved = if shape.get_Fill(&mut cur).is_ok() && !cur.is_null() {
-                windows::core::IUnknown::from_raw(cur).cast::<IBrush>().ok()
-            } else {
-                None
-            };
-            originals.0.insert(handle, saved);
-        }
+        originals.0.entry(handle).or_insert_with(|| brush_of(&element, part));
         drop(originals);
-        // The top border line is always hidden while Lumen styles the taskbar.
-        let argb = if stroke { 0 } else { desired as u32 };
-        let color = UiColor { a: (argb >> 24) as u8, r: (argb >> 16) as u8, g: (argb >> 8) as u8, b: argb as u8 };
-        let Some(brush) = solid_brush(color) else {
+        let argb = if part == Part::Stroke { 0 } else { desired as u32 };
+        let kind = desired >> 33;
+        let brush = if part == Part::Stroke || kind == SOLID {
+            let color = UiColor { a: (argb >> 24) as u8, r: (argb >> 16) as u8, g: (argb >> 8) as u8, b: argb as u8 };
+            solid_brush(color)
+        } else {
+            acrylic_brush(argb, kind)
+        };
+        let Some(brush) = brush else {
             log("could not create a brush");
             return false;
         };
-        let hr = shape.put_Fill(brush.as_raw());
-        log(&format!("fill #{argb:08X} on {handle}: {hr:?}"));
-        hr.is_ok()
+        let done = set_brush(&element, part, Some(&brush));
+        log(&format!("fill #{argb:08X} kind {kind} on {handle}: {done}"));
+        done
     }
 }
 
 fn restyle_all() {
-    let targets: Vec<(u64, bool)> = tree().targets.iter().map(|(&h, &st)| (h, st)).collect();
-    for (h, stroke) in targets {
-        style(h, stroke);
+    let targets: Vec<(u64, Part)> = tree().targets.iter().map(|(&h, &part)| (h, part)).collect();
+    for (h, part) in targets {
+        style(h, part);
     }
 }
 
@@ -303,7 +449,9 @@ fn restyle_all() {
 unsafe extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let r = catch_unwind(AssertUnwindSafe(|| match msg {
         WM_LUMEN_APPLY => {
-            DESIRED.store((1u64 << 32) | (wp.0 as u64 & 0xFFFF_FFFF), Ordering::SeqCst);
+            // Explorer's taskbar only ever takes a solid fill.
+            let kind = if host() == Host::Taskbar { SOLID } else { (lp.0 as u64).min(ACRYLIC) };
+            DESIRED.store(desired(wp.0 as u64, kind), Ordering::SeqCst);
             restyle_all();
             Some(LRESULT(1))
         }
@@ -329,9 +477,10 @@ fn create_control_window() {
     }
     unsafe {
         let Ok(instance) = GetModuleHandleW(PCWSTR::null()) else { return };
-        let class = WNDCLASSW { lpfnWndProc: Some(control_proc), hInstance: instance.into(), lpszClassName: w!("LumenTapWnd"), ..Default::default() };
+        let name = host().class();
+        let class = WNDCLASSW { lpfnWndProc: Some(control_proc), hInstance: instance.into(), lpszClassName: name, ..Default::default() };
         RegisterClassW(&class);
-        match CreateWindowExW(WINDOW_EX_STYLE(0), w!("LumenTapWnd"), w!("Lumen taskbar"), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, instance, None) {
+        match CreateWindowExW(WINDOW_EX_STYLE(0), name, w!("Lumen taskbar"), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, instance, None) {
             Ok(h) => {
                 WINDOW.store(h.0 as isize, Ordering::SeqCst);
                 log(&format!("control window ready on thread {}", windows::Win32::System::Threading::GetCurrentThreadId()));
@@ -354,21 +503,21 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
             if mutation == 0 {
                 let ty = wide(element.type_name);
                 let name = wide(element.name);
-                let is_bg = (name == "BackgroundFill" || name == "BackgroundStroke") && ty.ends_with("Rectangle");
-                let is_target = {
+                let part = host().part(&ty, &name);
+                let target = {
                     let mut t = tree();
                     t.parents.insert(relation.child, relation.parent);
                     t.types.insert(handle, ty);
-                    let target = is_bg && under_taskbar(&t, handle);
-                    if target {
-                        t.targets.insert(handle, name == "BackgroundStroke");
+                    let target = part.filter(|_| host() != Host::Taskbar || under_taskbar(&t, handle));
+                    if let Some(part) = target {
+                        t.targets.insert(handle, part);
                     }
                     target
                 };
-                if is_target {
-                    log(&format!("found taskbar {name} ({handle}) on thread {}", windows::Win32::System::Threading::GetCurrentThreadId()));
+                if let Some(part) = target {
+                    log(&format!("found {name} ({handle}) on thread {}", windows::Win32::System::Threading::GetCurrentThreadId()));
                     if DESIRED.load(Ordering::SeqCst) >> 32 != 0 {
-                        style(handle, name == "BackgroundStroke");
+                        style(handle, part);
                     }
                 }
             } else {
@@ -402,7 +551,7 @@ impl IObjectWithSite_Impl for Tap_Impl {
                 if diag.GetInitializationData(&mut data).is_ok() {
                     let text = wide(data);
                     if let Ok(argb) = u32::from_str_radix(text.trim(), 16) {
-                        DESIRED.store((1u64 << 32) | argb as u64, Ordering::SeqCst);
+                        DESIRED.store(desired(argb.into(), SOLID), Ordering::SeqCst);
                     }
                     if !data.is_null() {
                         drop(BSTR::from_raw(data));
@@ -488,7 +637,7 @@ pub unsafe extern "system" fn DllMain(module: windows::Win32::Foundation::HINSTA
         MODULE.store(module.0 as isize, Ordering::SeqCst);
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
         log(&format!("loaded into {exe}"));
-        if in_explorer() {
+        if Host::of(&exe).is_some() {
             std::thread::spawn(|| {
                 let _ = catch_unwind(install);
             });
@@ -497,11 +646,7 @@ pub unsafe extern "system" fn DllMain(module: windows::Win32::Foundation::HINSTA
     true.into()
 }
 
-fn in_explorer() -> bool {
-    std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).as_deref() == Some("explorer.exe")
-}
-
-/// Runs inside Explorer: connects XAML diagnostics with this DLL as the TAP, then signals
+/// Runs inside the host: connects XAML diagnostics with this DLL as the TAP, then signals
 /// Lumen through the ready event either way.
 fn install() {
     use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -548,4 +693,27 @@ fn install() {
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     S_FALSE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_host_paints_its_own_backgrounds() {
+        let start = Host::of(r"C:\Windows\SystemApps\x\StartMenuExperienceHost.exe");
+        assert_eq!(start, Some(Host::Start));
+        assert_eq!(Host::of("notepad.exe"), None);
+        assert_eq!(Host::Start.part("Windows.UI.Xaml.Controls.Border", "AcrylicBorder"), Some(Part::Border));
+        assert_eq!(Host::Start.part("Windows.UI.Xaml.Controls.Grid", "AcrylicBorder"), None);
+        assert_eq!(Host::Notifications.part("Windows.UI.Xaml.Controls.Grid", "NotificationCenterGrid"), Some(Part::Panel));
+        assert_eq!(Host::Taskbar.part("Windows.UI.Xaml.Shapes.Rectangle", "BackgroundStroke"), Some(Part::Stroke));
+    }
+
+    #[test]
+    fn blur_has_no_tint_and_acrylic_keeps_it() {
+        assert!(acrylic_xaml(0x80FF_0000, BLUR).contains("TintOpacity=\"0.00\""));
+        assert!(acrylic_xaml(0x80FF_0000, ACRYLIC).contains("TintColor=\"#FF0000\" TintOpacity=\"0.50\""));
+        assert_eq!(desired(0x1122_3344, ACRYLIC) >> 33, ACRYLIC);
+    }
 }

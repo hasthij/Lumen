@@ -110,24 +110,51 @@ impl IconLoader {
     }
 }
 
+/// The largest size of the shape `w` by `h` that fits a square of `side`.
+fn fit(w: u32, h: u32, side: u32) -> (u32, u32) {
+    let longest = w.max(h).max(1);
+    let part = |v: u32| (u64::from(v) * u64::from(side) / u64::from(longest)).max(1) as u32;
+    (part(w), part(h))
+}
+
 pub unsafe fn load(wic: &IWICImagingFactory, target: &str, px: i32) -> Option<Pixels> {
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
     let factory: IShellItemImageFactory = item.cast().ok()?;
     // A picture file (a chat avatar) wants its picture; anything else wants its icon.
     let lower = target.to_lowercase();
     let flags = if [".png", ".jpg", ".jpeg", ".bmp"].iter().any(|e| lower.ends_with(e)) { SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK };
-    let hbm = factory.GetImage(SIZE { cx: px, cy: px }, flags).ok()?;
+    let size = SIZE { cx: px, cy: px };
+    // A broken or half downloaded picture has no thumbnail, but still has an icon.
+    let hbm = factory.GetImage(size, flags).or_else(|_| factory.GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)).ok()?;
     let result = (|| -> windows::core::Result<Pixels> {
         let bmp = wic.CreateBitmapFromHBITMAP(hbm, HPALETTE::default(), WICBitmapUseAlpha)?; // the shell's alpha is straight; the converter premultiplies
+        let (mut bw, mut bh) = (0, 0);
+        bmp.GetSize(&mut bw, &mut bh)?;
+        // A wide or tall picture keeps its shape, centred on a clear square.
+        let (w, h) = (px as u32, px as u32);
+        let (sw, sh) = fit(bw, bh, w);
         let scaled = wic.CreateBitmapScaler()?;
-        scaled.Initialize(&bmp, px as u32, px as u32, WICBitmapInterpolationModeHighQualityCubic)?;
+        scaled.Initialize(&bmp, sw, sh, WICBitmapInterpolationModeHighQualityCubic)?;
         let conv = wic.CreateFormatConverter()?;
         conv.Initialize(&scaled, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let (w, h) = (px as u32, px as u32);
         let mut data = vec![0u8; (w * h * 4) as usize];
-        conv.CopyPixels(std::ptr::null(), w * 4, &mut data)?;
+        let first = (((h - sh) / 2 * w + (w - sw) / 2) * 4) as usize;
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut data[first..])?;
         Ok(Pixels { w, h, data })
     })();
     let _ = DeleteObject(hbm);
     result.ok()
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::fit;
+
+    #[test]
+    fn a_thumbnail_keeps_its_shape_inside_the_square() {
+        assert_eq!(fit(192, 108, 96), (96, 54));
+        assert_eq!(fit(108, 192, 96), (54, 96));
+        assert_eq!(fit(32, 32, 96), (96, 96));
+        assert_eq!(fit(4000, 1, 96), (96, 1));
+    }
 }

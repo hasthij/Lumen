@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows::Foundation::{AsyncStatus, IAsyncOperation};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
@@ -129,7 +130,8 @@ struct Slot {
 }
 
 fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc<AtomicBool>, hwnd: usize, msg: u32) {
-    let mut mgr = Manager::RequestAsync().and_then(|o| o.get()).ok();
+    let mut windows_media = Sessions::default();
+    windows_media.ask();
     let notify = || unsafe {
         let _ = PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(0), LPARAM(0));
     };
@@ -140,7 +142,6 @@ fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc
     let mut last_primary = String::new();
     let mut sp_pid = 0u32;
     let mut sp_next = Instant::now();
-    let mut mgr_made = Instant::now();
     // Cover for the Spotify stand-in, looked up on a helper thread once per track.
     let fb_art: Arc<Mutex<Option<(String, Arc<Vec<u8>>, f64)>>> = Arc::new(Mutex::new(None));
     // Spotify exposes no timeline: count playing time ourselves (seeks are not seen).
@@ -166,29 +167,21 @@ fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc
                 Err(_) => break,
             }
         };
-        if mgr.is_none() {
-            mgr = Manager::RequestAsync().and_then(|o| o.get()).ok();
-        }
-        let mut sessions = mgr.as_ref().map(list).unwrap_or_default();
+        windows_media.take_answer();
+        let mut sessions = windows_media.manager.as_ref().map(list).unwrap_or_default();
         if sessions.is_empty() {
-            // A manager made before any app registered can stay empty; make a fresh one (not on every poll:
-            // each one is a WinRT activation), then ask for the current session.
-            if rebuild_due(mgr_made.elapsed()) || mgr.is_none() {
-                mgr = Manager::RequestAsync().and_then(|o| o.get()).ok();
-                mgr_made = Instant::now();
-            }
-            if let Some(m) = &mgr {
-                sessions = list(m);
-                if sessions.is_empty() {
-                    if let Ok(s) = m.GetCurrentSession() {
-                        let id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-                        sessions.push((id, s));
-                    }
+            // A manager made before any app registered can stay empty, so a fresh one is asked
+            // for now and then, and this one is asked for its current session.
+            windows_media.ask();
+            if let Some(m) = &windows_media.manager {
+                if let Ok(s) = m.GetCurrentSession() {
+                    let id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+                    sessions.push((id, s));
                 }
             }
         }
         if sessions.len() != last_n {
-            crate::info!("island media: manager={} sessions={:?}", mgr.is_some(), sessions.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>());
+            crate::info!("island media: manager={} sessions={:?}", windows_media.manager.is_some(), sessions.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>());
             last_n = sessions.len();
         }
         let cmd_was_some = cmd.is_some();
@@ -355,6 +348,55 @@ pub fn app_name(id: &str) -> String {
 
 /// Minimum gap between rebuilding the session manager while no app has a media session.
 const MANAGER_REBUILD: Duration = Duration::from_secs(3);
+/// Windows' media service can stop answering; a question this old is given up on.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+/// The system's list of players, asked for without ever waiting on it.
+#[derive(Default)]
+struct Sessions {
+    manager: Option<Manager>,
+    question: Option<IAsyncOperation<Manager>>,
+    asked: Option<Instant>,
+    failing: bool,
+}
+
+impl Sessions {
+    fn ask(&mut self) {
+        if self.question.is_some() || self.asked.is_some_and(|at| !rebuild_due(at.elapsed())) {
+            return;
+        }
+        self.asked = Some(Instant::now());
+        match Manager::RequestAsync() {
+            Ok(question) => self.question = Some(question),
+            Err(e) => self.failed(&e),
+        }
+    }
+
+    fn take_answer(&mut self) {
+        let Some(question) = &self.question else { return };
+        match question.Status() {
+            Ok(AsyncStatus::Started) if self.asked.is_some_and(|at| at.elapsed() < ANSWER_WITHIN) => return,
+            // GetResults also carries the error of a question that failed.
+            Ok(_) => match question.GetResults() {
+                Ok(manager) => {
+                    self.manager = Some(manager);
+                    self.failing = false;
+                }
+                Err(e) => self.failed(&e),
+            },
+            Err(e) => self.failed(&e),
+        }
+        self.question = None;
+    }
+
+    /// Said once, not at every try.
+    fn failed(&mut self, e: &windows::core::Error) {
+        if !self.failing {
+            crate::warn!("island media: Windows did not give its media sessions: {e}");
+            self.failing = true;
+        }
+    }
+}
 /// Gap between full-window scans while Spotify is not running.
 const SPOTIFY_RESCAN: Duration = Duration::from_secs(5);
 

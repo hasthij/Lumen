@@ -15,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::clock::Clock;
 use crate::config::ClockConfig;
 use crate::config::Config;
+use crate::dock::{Dock, Out};
+use crate::topbar::{self, TopBar};
 use crate::island::{Island, MicKey};
 use crate::launcher::Launcher;
 use crate::macnotif::{MacNotif, Notice};
@@ -28,7 +30,8 @@ pub const WM_OPEN_LAUNCHER: u32 = WM_APP + 2;
 pub const WM_OPEN_SETTINGS: u32 = WM_APP + 3;
 /// Posted by the clock window after it was dragged in move mode.
 pub const WM_CLOCK_MOVED: u32 = WM_APP + 4;
-/// Posted by `lumen --restore`: turn the taskbar module off and restore the taskbar.
+/// Posted by `lumen --restore` and `--uninstall`: turn the taskbar and Dock modules off and
+/// restore the taskbar.
 pub const WM_RESTORE_TASKBAR: u32 = WM_APP + 5;
 /// Posted by the foreground watcher whenever the active window changes.
 const WM_FOREGROUND: u32 = WM_APP + 6;
@@ -38,6 +41,8 @@ pub const WM_MACNOTIF_TEST: u32 = WM_APP + 7;
 pub const WM_MOVE_DONE: u32 = WM_APP + 8;
 /// A skin window got a mouse event; wParam is its hwnd, lParam packs kind, x and y.
 pub const WM_SKIN_MOUSE: u32 = WM_APP + 9;
+/// The Dock asks for something; `Dock::take` says what.
+const WM_DOCK: u32 = WM_APP + 10;
 /// Tag on the WM_COPYDATA that carries a notification.
 pub const NOTIFY_MAGIC: usize = 0x4C4E_4F54;
 static APP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -71,7 +76,7 @@ unsafe fn on_update_result(hwnd: HWND, manual: bool) {
     let h = hwnd.0 as isize;
     std::thread::spawn(move || {
         let ok = match crate::update::download(&r) {
-            Some(setup) => std::process::Command::new(setup).arg("/S").spawn().is_ok(),
+            Some(setup) => std::process::Command::new(setup).arg("/update").spawn().is_ok(),
             None => false,
         };
         let _ = PostMessageW(HWND(h as *mut _), crate::update::WM_UPDATE_DONE, WPARAM(ok as usize), LPARAM(0));
@@ -95,7 +100,7 @@ unsafe extern "system" fn on_foreground(_: windows::Win32::UI::Accessibility::HW
 
 /// Is the desktop in front? `None` for windows that shouldn't change the answer (the
 /// taskbar, tray overflow, Lumen's own windows), so clicking them keeps the clock up.
-fn desktop_in_front() -> Option<bool> {
+pub(crate) fn desktop_in_front() -> Option<bool> {
     unsafe {
         let fg = GetForegroundWindow();
         let mut buf = [0u16; 64];
@@ -107,7 +112,7 @@ fn desktop_in_front() -> Option<bool> {
             // foreground window; it must not count as "an app is in front", or the clock
             // would drop behind the desktop while the menu is open.
             c if c.starts_with('#') => None,
-            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "LumenLauncher" | "LumenIsland" | "LumenMacNotif" | "LumenSettings" | "LumenApp" | "" => None,
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "LumenLauncher" | "LumenIsland" | "LumenMacNotif" | "LumenSettings" | "LumenApp" | "LumenDock" | "LumenDockInput" | "LumenDockEffect" | "LumenTopBar" | "" => None,
             _ => {
                 // Tool windows, tooltips and similar helpers aren't apps either.
                 let ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
@@ -141,6 +146,8 @@ const CMD_OPEN_CONFIG: usize = 102;
 const CMD_OPEN_LOG: usize = 103;
 const CMD_ISLAND: usize = 109;
 const CMD_MACNOTIF: usize = 110;
+const CMD_DOCK: usize = 111;
+const CMD_TOPBAR: usize = 112;
 const CMD_QUIT: usize = 199;
 
 thread_local! {
@@ -160,6 +167,8 @@ grid_overlay: Option<crate::gridview::GridOverlay>,
     launcher: Option<Launcher>,
     island: Option<Island>,
     macnotif: Option<MacNotif>,
+    dock: Option<Dock>,
+    topbar: Option<TopBar>,
     settings: Option<Settings>,
     taskbar: Option<Taskbar>,
     /// Why the taskbar module last stopped on its own, shown in settings.
@@ -182,10 +191,14 @@ pub fn run(open_settings: bool) -> Result<()> {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     };
     let cfg = Config::load();
-    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, mic_hotkey_ok: [true; 3], taskbar_created, icon: crate::icon::create() };
+    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, dock: None, topbar: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, mic_hotkey_ok: [true; 3], taskbar_created, icon: crate::icon::create() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|app| {
         app.add_tray();
+        if !dock_hides_taskbar(&app.cfg) {
+            // In case Lumen did not get to do it when it last ended.
+            crate::dock::restore_taskbar();
+        }
         app.apply_modules();
         if open_settings {
             app.open_settings();
@@ -221,6 +234,18 @@ pub fn island_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 /// Messages for the notification window, routed to MacNotif if it is on.
 pub fn macnotif_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     with_app(|app| app.macnotif.as_mut().and_then(|m| m.handle(msg, wp, lp))).flatten()
+}
+
+/// Messages for the top bar and its menus. A power command runs with the app not borrowed, so
+/// everything else keeps working while it asks "are you sure".
+pub fn topbar_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+    match with_app(|app| app.topbar.as_mut().and_then(|t| t.handle(hwnd, msg, wp, lp))).flatten() {
+        Some(topbar::Out::Power(cmd)) => topbar::power(cmd),
+        Some(out) => {
+            with_app(|app| app.topbar_request(out));
+        }
+        None => {}
+    }
 }
 
 /// Messages for the settings window. Changes it makes are applied right after.
@@ -287,6 +312,37 @@ impl App {
                 crate::info!("macnotif module off");
             }
             _ => {}
+        }
+        match (self.cfg.modules.dock, self.dock.is_some()) {
+            (true, false) => {
+                self.dock = Dock::start(self.cfg.dock.clone(), self.hwnd, WM_DOCK);
+                if self.dock.is_some() {
+                    crate::info!("dock module on");
+                }
+            }
+            (false, true) => {
+                self.dock = None;
+                crate::info!("dock module off");
+            }
+            _ => {}
+        }
+        match (self.cfg.modules.topbar, self.topbar.is_some()) {
+            (true, false) => match TopBar::create(&self.cfg.topbar.autohide) {
+                Ok(mut bar) => {
+                    bar.set_look(&self.cfg.topbar);
+                    self.topbar = Some(bar);
+                    crate::info!("top bar module on");
+                }
+                Err(e) => crate::error!("could not start the top bar: {e}"),
+            },
+            (false, true) => {
+                self.topbar = None;
+                crate::info!("top bar module off");
+            }
+            _ => {}
+        }
+        if let Some(i) = self.island.as_mut() {
+            i.set_bar(self.cfg.modules.topbar.then(|| self.cfg.topbar.look()));
         }
         match (self.cfg.modules.launcher, self.launcher.is_some()) {
             (true, false) => match Launcher::create(&self.cfg.launcher, &self.cfg.appearance) {
@@ -456,6 +512,10 @@ impl App {
         if save {
             self.cfg.save();
         }
+        if let Some(bar) = self.topbar.as_mut() {
+            bar.set_mode(&self.cfg.topbar.autohide);
+            bar.set_look(&self.cfg.topbar);
+        }
         self.apply_modules();
         if mic_changed {
             self.register_mic_hotkeys();
@@ -476,6 +536,56 @@ impl App {
         if let Some(m) = self.macnotif.as_mut() {
             m.set_config(&self.cfg.macnotif);
         }
+        if let Some(d) = &self.dock {
+            d.set_config(self.cfg.dock.clone());
+        }
+    }
+
+    /// Does what the Dock asked for.
+    fn dock_requests(&mut self) {
+        for out in self.dock.as_ref().map(Dock::take).unwrap_or_default() {
+            match out {
+                Out::Config(dock) => {
+                    self.cfg.dock = *dock;
+                    self.cfg.save();
+                    self.sync_settings();
+                }
+                Out::Launcher => match self.launcher.as_mut() {
+                    Some(l) => l.toggle(true),
+                    None => crate::dock::windows_search(),
+                },
+                Out::Settings => {
+                    self.open_settings();
+                    if let Some(s) = self.settings.as_mut() {
+                        s.show_page(crate::settings::Page::Dock);
+                    }
+                }
+                Out::QuitDock => self.set_dock(false),
+                Out::QuitLumen => self.command(CMD_QUIT),
+            }
+        }
+    }
+
+    /// Does what the top bar asked for.
+    fn topbar_request(&mut self, out: topbar::Out) {
+        match out {
+            topbar::Out::Settings => {
+                self.open_settings();
+                if let Some(s) = self.settings.as_mut() {
+                    s.show_page(crate::settings::Page::TopBar);
+                }
+            }
+            topbar::Out::QuitBar => self.command(CMD_TOPBAR),
+            topbar::Out::QuitLumen => self.command(CMD_QUIT),
+            topbar::Out::Power(cmd) => topbar::power(cmd),
+        }
+    }
+
+    fn set_dock(&mut self, on: bool) {
+        self.cfg.modules.dock = on;
+        self.cfg.save();
+        self.apply_modules();
+        self.sync_settings();
     }
 
     fn open_settings(&mut self) {
@@ -493,6 +603,11 @@ impl App {
     fn restore_taskbar(&mut self) {
         self.taskbar = None;
         self.cfg.modules.taskbar = false;
+        // The Dock may stay, but not in place of the taskbar.
+        self.cfg.dock.hide_taskbar = false;
+        if let Some(d) = &self.dock {
+            d.set_config(self.cfg.dock.clone());
+        }
         self.cfg.save();
         crate::taskbar::restore_windows_look();
         self.taskbar_note = "Restored to Windows' normal taskbar".into();
@@ -713,9 +828,11 @@ impl App {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.clock), CMD_CLOCK, w!("Skins"));
             let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.launcher), CMD_LAUNCHER, w!("Launcher"));
-            let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.taskbar), CMD_TASKBAR, w!("Clear taskbar"));
+            let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.taskbar), CMD_TASKBAR, w!("Window blur"));
             let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.island), CMD_ISLAND, w!("Island"));
             let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.macnotif), CMD_MACNOTIF, w!("Notifications"));
+            let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.dock), CMD_DOCK, w!("Dock"));
+            let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.topbar), CMD_TOPBAR, w!("Top bar"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD, w!("Reload skin"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w!("Open settings file"));
@@ -763,6 +880,13 @@ impl App {
             }
             CMD_MACNOTIF => {
                 self.cfg.modules.macnotif = !self.cfg.modules.macnotif;
+                self.cfg.save();
+                self.apply_modules();
+                self.sync_settings();
+            }
+            CMD_DOCK => self.set_dock(!self.cfg.modules.dock),
+            CMD_TOPBAR => {
+                self.cfg.modules.topbar = !self.cfg.modules.topbar;
                 self.cfg.save();
                 self.apply_modules();
                 self.sync_settings();
@@ -845,6 +969,9 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_FOREGROUND => {
+                if let Some(bar) = self.topbar.as_mut() {
+                    bar.foreground_changed();
+                }
                 if let Some(front) = desktop_in_front() {
                     for c in self.skins.iter_mut() {
                         c.set_desktop_in_front(front);
@@ -880,7 +1007,14 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            WM_DOCK => {
+                self.dock_requests();
+                Some(LRESULT(0))
+            }
             WM_RESTORE_TASKBAR => {
+                // Or the save below would write "Dock on" back over what the command saved.
+                self.cfg.modules.dock = false;
+                self.apply_modules();
                 self.restore_taskbar();
                 Some(LRESULT(0))
             }
@@ -968,6 +1102,9 @@ impl App {
                 // Explorer restarted: the tray icon is gone, put it back.
                 crate::info!("Explorer restarted, re-adding tray icon");
                 self.add_tray();
+                if let Some(bar) = self.topbar.as_mut() {
+                    bar.explorer_restarted();
+                }
                 if let Some(t) = self.taskbar.as_mut() {
                     if t.explorer_restarted() {
                         // Give the new taskbar a moment to build its XAML tree.
@@ -985,6 +1122,12 @@ impl App {
                 self.clock_tick(true);
                 Some(LRESULT(0))
             }
+            // Windows ends the process without unwinding at sign-out and shutdown, so the Dock
+            // has to hand the taskbar back now. A cancelled shutdown arrives with `wp` 0.
+            WM_ENDSESSION if wp.0 != 0 => {
+                self.dock = None;
+                Some(LRESULT(0))
+            }
             WM_DESTROY => {
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))
@@ -992,6 +1135,11 @@ impl App {
             _ => None,
         }
     }
+}
+
+/// Whether this configuration has the Dock keeping the Windows taskbar hidden.
+fn dock_hides_taskbar(cfg: &Config) -> bool {
+    cfg.modules.dock && cfg.dock.hide_taskbar
 }
 
 unsafe fn create_window() -> Result<HWND> {
@@ -1153,6 +1301,19 @@ mod hotkey_tests {
 mod tests {
     use windows::Win32::System::Memory::{GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MIN_ENABLE};
     use windows::Win32::System::Threading::GetCurrentProcess;
+
+    #[test]
+    fn the_taskbar_stays_hidden_only_for_a_running_dock() {
+        let mut cfg = crate::config::Config::default();
+        cfg.modules.dock = true;
+        cfg.dock.hide_taskbar = true;
+        assert!(super::dock_hides_taskbar(&cfg));
+        cfg.dock.hide_taskbar = false;
+        assert!(!super::dock_hides_taskbar(&cfg));
+        cfg.dock.hide_taskbar = true;
+        cfg.modules.dock = false;
+        assert!(!super::dock_hides_taskbar(&cfg));
+    }
 
     #[test]
     fn pin_working_set_sets_a_hard_minimum() {

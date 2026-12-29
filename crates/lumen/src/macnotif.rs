@@ -5,7 +5,6 @@
 //! `Scene` items and animated by a timer that runs only while something is moving.
 //! Clicking a card opens the app it came from (its window if it is running, else the app).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, Result};
@@ -894,7 +893,7 @@ fn pick_monitor(mode: &str) -> HMONITOR {
     }
 }
 
-fn dpi_scale(mon: HMONITOR) -> f32 {
+pub(crate) fn dpi_scale(mon: HMONITOR) -> f32 {
     unsafe {
         let (mut x, mut y) = (96u32, 96u32);
         if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() && x >= 48 {

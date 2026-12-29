@@ -427,6 +427,17 @@ pub fn drag(hwnd: HWND, e: &Entry) {
     }
 }
 
+/// Drags one file away as a copy; blocks until it is dropped or the drag is given up.
+pub fn drag_copy(path: &str) {
+    let data = IDataObject::from(DragData { fmts: RefCell::new(path_formats(&[path])) });
+    let src: IDropSource = Src.into();
+    let mut effect = DROPEFFECT_NONE;
+    let dropped = unsafe { DoDragDrop(&data, &src, DROPEFFECT_COPY, &mut effect) };
+    if dropped.is_err() {
+        crate::warn!("{path} could not be dragged: {dropped:?}");
+    }
+}
+
 /// (clipboard format, bytes) pairs, best first.
 type Formats = Vec<(u16, Vec<u8>)>;
 

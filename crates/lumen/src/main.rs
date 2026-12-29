@@ -1,7 +1,7 @@
 //! Lumen: an all-in-one Windows customization app.
 //!
 //! Modules: desktop clock (native Rainmeter skin renderer) and launcher (PowerToys Run
-//! replacement). Clear taskbar comes next.
+//! replacement). Window blur comes next.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -9,6 +9,7 @@ mod app;
 mod autostart;
 mod clock;
 mod config;
+mod dock;
 mod fullscreen;
 mod gfx;
 mod gridview;
@@ -19,12 +20,15 @@ mod launcher;
 mod macnotif;
 #[macro_use]
 mod log;
+mod look;
 mod pacer;
 mod rainmeter;
 mod settings;
 mod taskbar;
 mod theme;
+mod topbar;
 mod update;
+mod vsync;
 mod winnotif;
 
 use windows::core::w;
@@ -64,6 +68,7 @@ fn main() {
         let out = args.get(i + 2).cloned().unwrap_or_else(|| "island.bmp".into());
         let cfg = config::Config::load();
         let Ok(mut isl) = island::Island::create(&cfg.island) else { std::process::exit(1) };
+        isl.set_bar(cfg.modules.topbar.then(|| cfg.topbar.look()));
         let code = match isl.snapshot(&tab) {
             Some((w, h, px)) => write_bmp(&out, w, h, &px),
             None => 2,
@@ -90,6 +95,53 @@ fn main() {
         let text = args.get(i + 2).filter(|a| !a.starts_with("--")).cloned().unwrap_or_default();
         std::process::exit(send_notice(&title, &text, &opt("--app"), &opt("--url")));
     }
+    // `--dock [settings.toml]`: only the Dock, next to a running Lumen, until standard input ends.
+    if let Some(i) = args.iter().position(|a| a == "--dock") {
+        let cfg = match args.get(i + 1).map(std::fs::read_to_string) {
+            None => config::Config::load(),
+            Some(text) => match text.map_err(|e| e.to_string()).and_then(|t| toml::from_str(&t).map_err(|e| e.to_string())) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            },
+        };
+        dock::stand_alone(cfg);
+        return;
+    }
+    // `--dock-snapshot <out.bmp> [settings.toml]`: render the Dock without showing it.
+    if let Some(i) = args.iter().position(|a| a == "--dock-snapshot") {
+        let out = args.get(i + 1).cloned().unwrap_or_else(|| "dock.bmp".into());
+        let cfg = args.get(i + 2).map_or_else(config::Config::load, |path| read_config(path));
+        match dock::snapshot(cfg.dock) {
+            Ok((w, h, px)) => std::process::exit(write_bmp(&out, w, h, &px)),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // `--topbar`: only the top bar, next to a running Lumen, until standard input ends.
+    if args.iter().any(|a| a == "--topbar") {
+        topbar::stand_alone(&config::Config::load().topbar);
+        return;
+    }
+    // `--topbar-snapshot <out.bmp> [app name] [menu or -] [settings.toml]`: render without showing.
+    if let Some(i) = args.iter().position(|a| a == "--topbar-snapshot") {
+        let out = args.get(i + 1).cloned().unwrap_or_else(|| "topbar.bmp".into());
+        let app = args.get(i + 2).map_or("Lumen", String::as_str);
+        let cfg = args.get(i + 4).map_or_else(config::Config::load, |path| read_config(path)).topbar;
+        // A fourth word draws that menu instead of the bar.
+        let menu = args.get(i + 3).filter(|m| *m != "-");
+        match menu.map_or_else(|| topbar::snapshot(&cfg, app), |menu| topbar::menu_snapshot(&cfg, app, menu)) {
+            Ok((w, h, px)) => std::process::exit(write_bmp(&out, w, h, &px)),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(i) = args.iter().position(|a| a == "--query") {
         let q = args.get(i + 1).cloned().unwrap_or_default();
         let cfg = config::Config::load();
@@ -108,6 +160,8 @@ fn main() {
             "island" => settings::Page::Island,
             "macnotif" | "notifications" => settings::Page::MacNotif,
             "taskbar" => settings::Page::Taskbar,
+            "dock" => settings::Page::Dock,
+            "topbar" => settings::Page::TopBar,
             "launcher" => settings::Page::Launcher,
             "about" => settings::Page::About,
             _ => settings::Page::General,
@@ -132,12 +186,14 @@ fn main() {
             None => 2,
         });
     }
-    // `lumen --restore`: undo the clear taskbar even if Lumen's windows won't open.
+    // `lumen --restore`: undo the clear or hidden taskbar even if Lumen's windows won't open.
     if args.iter().any(|a| a == "--restore") {
         let mut cfg = config::Config::load();
         cfg.modules.taskbar = false;
+        cfg.modules.dock = false;
         cfg.save();
         taskbar::restore_windows_look();
+        dock::restore_taskbar();
         unsafe {
             if let Ok(hwnd) = FindWindowW(w!("LumenApp"), None) {
                 let _ = PostMessageW(hwnd, app::WM_RESTORE_TASKBAR, WPARAM(0), LPARAM(0));
@@ -146,15 +202,17 @@ fn main() {
         if args.iter().any(|a| a == "--restart-explorer") {
             taskbar::restart_explorer();
         }
-        println!("Taskbar restored to normal and the clear taskbar turned off.");
+        println!("Taskbar restored to normal and window blur and the Dock turned off.");
         return;
     }
     // `lumen --uninstall`: undo everything Lumen changed in Windows before removing it.
     if args.iter().any(|a| a == "--uninstall") {
         let mut cfg = config::Config::load();
         cfg.modules.taskbar = false;
+        cfg.modules.dock = false;
         cfg.save();
         taskbar::restore_windows_look();
+        dock::restore_taskbar();
         autostart::set(false);
         unsafe {
             if let Ok(hwnd) = FindWindowW(w!("LumenApp"), None) {
@@ -226,6 +284,18 @@ fn send_notice(title: &str, text: &str, exe: &str, url: &str) -> i32 {
         }
     }
     0
+}
+
+/// The settings file a snapshot was asked to use; ends the run when it cannot be read.
+fn read_config(path: &str) -> config::Config {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string());
+    match text.and_then(|t| toml::from_str(&t).map_err(|e| e.to_string())) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn launcher_snapshot(q: &str, out: &str) -> i32 {

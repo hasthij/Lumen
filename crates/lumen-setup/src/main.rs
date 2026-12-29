@@ -6,16 +6,15 @@
 
 #![windows_subsystem = "windows"]
 
+mod ui;
+
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::{w, Interface, HSTRING};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -27,18 +26,85 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Lumen";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn main() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Window class of the running app, asked to close before its files are replaced.
+const LUMEN_CLASS: &str = "LumenApp";
+const CLOSE_POLL_MS: u64 = 100;
+const CLOSE_POLLS: u32 = 30;
+
+#[derive(PartialEq, Debug)]
+enum Mode {
+    /// Show the setup window; `auto` installs at once (Lumen's own updater).
+    Window { auto: bool },
+    Silent,
+    Uninstall { silent: bool },
+    Snapshot,
+}
+
+fn mode(args: &[String], exe_name: &str) -> Mode {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let silent = has("/S") || has("--silent");
+    if exe_name == "uninstall" || has("--uninstall") {
+        Mode::Uninstall { silent }
+    } else if has("--snapshot") {
+        Mode::Snapshot
+    } else if silent {
+        Mode::Silent
+    } else {
+        Mode::Window { auto: has("/update") }
     }
+}
+
+fn main() {
+    init_com();
     let args: Vec<String> = std::env::args().collect();
     let exe_name = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase())).unwrap_or_default();
-    let silent = args.iter().any(|a| a == "/S" || a == "--silent");
-    if exe_name == "uninstall" || args.iter().any(|a| a == "--uninstall") {
-        uninstall(silent);
-    } else {
-        install(silent);
+    match mode(&args, &exe_name) {
+        Mode::Uninstall { silent } => uninstall(silent),
+        Mode::Silent => {
+            if let Err(e) = do_install(None, &|_| {}) {
+                message(&format!("Couldn't install Lumen:\n\n{e}"), MB_OK | MB_ICONERROR);
+            }
+        }
+        Mode::Window { auto } => window(auto),
+        Mode::Snapshot => {
+            if let Err(e) = snapshots(&args) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
     }
+}
+
+fn init_com() {
+    unsafe {
+        // Already initialised is fine; a real failure shows up when the shortcut is created.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+fn window(auto: bool) {
+    let upgrade = install_dir().join("lumen.exe").exists();
+    let from = if upgrade { installed_version() } else { None };
+    // A fresh install suggests starting with Windows; an update shows what is set now.
+    let autostart = !upgrade || autostart_enabled();
+    if let Err(e) = unsafe { ui::run(ui::View::new(upgrade, from, autostart, auto)) } {
+        message(&format!("Couldn't open setup:\n\n{e}"), MB_OK | MB_ICONERROR);
+    }
+}
+
+/// `--snapshot <folder>`: draw every screen to BMP files, installing nothing.
+fn snapshots(args: &[String]) -> Result<(), String> {
+    let folder = args.iter().skip_while(|a| *a != "--snapshot").nth(1).ok_or("usage: --snapshot <folder>")?;
+    let stages = [("ready", ui::Stage::Ready), ("working", ui::Stage::Working(1)), ("done", ui::Stage::Done), ("failed", ui::Stage::Failed("lumen.exe: Access is denied. (os error 5)".into()))];
+    for (name, stage) in stages {
+        let mut view = ui::View::new(true, Some("0.7.3".into()), true, false);
+        view.stage = stage;
+        view.progress = 0.55;
+        view.reached = 1;
+        unsafe { ui::snapshot(&view, 1.25, &Path::new(folder).join(format!("setup-{name}.bmp")))? };
+    }
+    Ok(())
 }
 
 fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -60,156 +126,66 @@ fn quiet(cmd: &str, args: &[&str]) {
     let _ = Command::new(cmd).args(args).creation_flags(CREATE_NO_WINDOW).status();
 }
 
+/// Asks Lumen to close so it can put the taskbar back, then makes sure it is gone.
 fn stop_lumen() {
+    let class = HSTRING::from(LUMEN_CLASS);
+    for _ in 0..CLOSE_POLLS {
+        let Ok(app) = (unsafe { FindWindowW(&class, None) }) else { break };
+        // A failed post means the window went away between the two calls.
+        let _ = unsafe { PostMessageW(app, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(std::time::Duration::from_millis(CLOSE_POLL_MS));
+    }
     quiet("taskkill", &["/F", "/IM", "lumen.exe"]);
     std::thread::sleep(std::time::Duration::from_millis(600));
 }
 
-const ID_GO: usize = 1;
-const ID_AUTOSTART: usize = 2;
-const ID_LAUNCH: usize = 3;
-const ID_STATUS: usize = 4;
-
-thread_local! {
-    static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `/S`: install (or upgrade) with no window, then start Lumen. Otherwise show the setup window.
-fn install(silent: bool) {
-    if silent {
-        if let Err(e) = do_install(false, false) {
-            message(&format!("Couldn't install Lumen:
-
-{e}"), MB_OK | MB_ICONERROR);
-        }
-        return;
-    }
-    unsafe { run_window() }
-}
-
-/// Copies the files and registers Lumen; the caller decides about autostart and launching.
-fn do_install(autostart: bool, launch: bool) -> Result<(), String> {
+/// Copies the files and registers Lumen, then starts it. `autostart` of `None` leaves the
+/// "start with Windows" setting alone. `step` is told which of `ui::STEPS` is starting.
+fn do_install(autostart: Option<bool>, step: &dyn Fn(usize)) -> Result<(), String> {
+    init_com();
     let dir = install_dir();
+    let exe = dir.join("lumen.exe");
+    step(0);
     stop_lumen();
+    step(1);
     write_files(&dir)?;
-    let _ = register(&dir);
-    make_shortcut(&dir.join("lumen.exe"), &start_menu_link());
-    if autostart {
-        set_autostart(&dir.join("lumen.exe"));
+    step(2);
+    register(&dir)?;
+    make_shortcut(&exe, &start_menu_link())?;
+    match autostart {
+        Some(true) => set_autostart(&exe)?,
+        Some(false) => remove_autostart()?,
+        None => {}
     }
-    if launch {
-        let _ = Command::new(dir.join("lumen.exe")).arg("--settings").current_dir(&dir).spawn();
-    } else {
-        // A silent upgrade brings Lumen straight back, without opening settings.
-        let _ = Command::new(dir.join("lumen.exe")).current_dir(&dir).spawn();
-    }
+    step(3);
+    Command::new(&exe).current_dir(&dir).spawn().map_err(|e| format!("Installed, but Lumen didn't start: {e}"))?;
     Ok(())
 }
 
-unsafe fn run_window() {
-    let hi = GetModuleHandleW(None).unwrap_or_default();
-    let class = w!("LumenSetupWindow");
-    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _), ..Default::default() };
-    RegisterClassW(&wc);
-    let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Lumen Setup"), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 480, 380, None, None, hi, None).unwrap_or_default();
-    let font = GetStockObject(DEFAULT_GUI_FONT);
-    let upgrade = install_dir().join("lumen.exe").exists();
-    let child = |class: PCWSTR, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize| {
-        let c = CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(text), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style), x, y, w, h, hwnd, HMENU(id as *mut _), hi, None).unwrap_or_default();
-        SendMessageW(c, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        c
-    };
-    let intro = if upgrade { "Lumen is already installed. Setup will update it and keep your settings." } else { "A desktop clock, launcher, clipboard and media island, and clear taskbar in one small app." };
-    child(w!("STATIC"), intro, 0, 24, 112, 416, 36, 0);
-    child(w!("STATIC"), &format!("Install to:  {}", install_dir().display()), 0, 24, 156, 416, 36, 0);
-    let a = child(w!("BUTTON"), "Start Lumen when I sign in to Windows", BS_AUTOCHECKBOX as u32, 24, 204, 416, 24, ID_AUTOSTART);
-    let l = child(w!("BUTTON"), "Open Lumen when setup finishes", BS_AUTOCHECKBOX as u32, 24, 232, 416, 24, ID_LAUNCH);
-    SendMessageW(a, BM_SETCHECK, WPARAM(1), LPARAM(0));
-    SendMessageW(l, BM_SETCHECK, WPARAM(1), LPARAM(0));
-    child(w!("STATIC"), "", 0, 24, 272, 300, 24, ID_STATUS);
-    child(w!("BUTTON"), if upgrade { "Update" } else { "Install" }, BS_DEFPUSHBUTTON as u32, 348, 292, 92, 30, ID_GO);
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+/// Opens the settings window of the freshly installed Lumen.
+fn open_settings() {
+    if let Err(e) = Command::new(install_dir().join("lumen.exe")).arg("--settings").current_dir(install_dir()).spawn() {
+        message(&format!("Couldn't open Lumen:\n\n{e}"), MB_OK | MB_ICONERROR);
     }
 }
 
-unsafe fn checked(hwnd: HWND, id: usize) -> bool {
-    SendMessageW(GetDlgItem(hwnd, id as i32).unwrap_or_default(), BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
+fn installed_version() -> Option<String> {
+    let mut buffer = [0u16; 32];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY), w!("DisplayVersion"), RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut size)) };
+    read.is_ok().then(|| String::from_utf16_lossy(&buffer).trim_end_matches('\0').to_string())
 }
 
-unsafe fn set_text(hwnd: HWND, id: usize, text: &str) {
-    let _ = SetDlgItemTextW(hwnd, id as i32, &HSTRING::from(text));
+fn autostart_enabled() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), w!("Lumen"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let dc = BeginPaint(hwnd, &mut ps);
-    let _ = FillRect(dc, &RECT { left: 0, top: 0, right: 480, bottom: 96 }, GetSysColorBrush(COLOR_WINDOW));
-    // Logo: black rounded tile with a centered orb.
-    let tile = CreateSolidBrush(COLORREF(0x0010_1010));
-    let orb = CreateSolidBrush(COLORREF(0x00F0_F0F0));
-    let pen = GetStockObject(NULL_PEN);
-    let (ob, op) = (SelectObject(dc, tile), SelectObject(dc, pen));
-    let _ = RoundRect(dc, 24, 20, 80, 76, 16, 16);
-    SelectObject(dc, orb);
-    let _ = Ellipse(dc, 40, 36, 64, 60);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    let _ = DeleteObject(tile);
-    let _ = DeleteObject(orb);
-    SetBkMode(dc, TRANSPARENT);
-    let big = CreateFontW(-28, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
-    let small = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
-    let old = SelectObject(dc, big);
-    let _ = TextOutW(dc, 96, 18, &"Lumen".encode_utf16().collect::<Vec<_>>());
-    SelectObject(dc, small);
-    SetTextColor(dc, COLORREF(0x0070_7070));
-    let _ = TextOutW(dc, 98, 54, &format!("Version {VERSION}").encode_utf16().collect::<Vec<_>>());
-    SelectObject(dc, old);
-    let _ = DeleteObject(big);
-    let _ = DeleteObject(small);
-    let _ = EndPaint(hwnd, &ps);
-}
-
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_PAINT => {
-            paint(hwnd);
-            LRESULT(0)
-        }
-        WM_COMMAND if (wp.0 & 0xFFFF) == ID_GO => {
-            if DONE.get() {
-                if checked(hwnd, ID_LAUNCH) {
-                    let _ = Command::new(install_dir().join("lumen.exe")).arg("--settings").current_dir(install_dir()).spawn();
-                }
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-            let (auto, launch) = (checked(hwnd, ID_AUTOSTART), checked(hwnd, ID_LAUNCH));
-            let _ = EnableWindow(GetDlgItem(hwnd, ID_GO as i32).unwrap_or_default(), false);
-            set_text(hwnd, ID_STATUS, "Installing...");
-            // The launch checkbox is honored on Finish, so install without opening settings here.
-            let _ = launch;
-            match do_install(auto, false) {
-                Ok(()) => {
-                    DONE.set(true);
-                    set_text(hwnd, ID_STATUS, "Lumen is installed and running.");
-                    set_text(hwnd, ID_GO, "Finish");
-                }
-                Err(e) => set_text(hwnd, ID_STATUS, &format!("Failed: {e}")),
-            }
-            let _ = EnableWindow(GetDlgItem(hwnd, ID_GO as i32).unwrap_or_default(), true);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+fn remove_autostart() -> Result<(), String> {
+    if !autostart_enabled() {
+        return Ok(());
     }
+    let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), w!("Lumen")) };
+    r.ok().map_err(|e| format!("Couldn't turn off start with Windows: {e}"))
 }
 
 fn write_files(dir: &Path) -> Result<(), String> {
@@ -259,32 +235,33 @@ fn register(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn set_autostart(exe: &Path) {
+fn set_autostart(exe: &Path) -> Result<(), String> {
     unsafe {
         let mut key = HKEY::default();
-        if RegCreateKeyExW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), 0, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None).is_ok() {
-            set_reg(key, "Lumen", &format!("\"{}\"", exe.display()));
-            let _ = RegCloseKey(key);
-        }
+        let opened = RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), 0, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None);
+        opened.ok().map_err(|e| format!("Couldn't turn on start with Windows: {e}"))?;
+        set_reg(key, "Lumen", &format!("\"{}\"", exe.display()));
+        let _ = RegCloseKey(key);
     }
+    Ok(())
 }
 
-fn make_shortcut(target: &Path, link: &Path) {
+fn make_shortcut(target: &Path, link: &Path) -> Result<(), String> {
+    let fail = |e: windows::core::Error| format!("Start menu shortcut: {e}");
     unsafe {
-        let Ok(l): Result<IShellLinkW, _> = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return };
-        let _ = l.SetPath(&HSTRING::from(target.as_os_str()));
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
+        l.SetPath(&HSTRING::from(target.as_os_str())).map_err(fail)?;
         if let Some(dir) = target.parent() {
-            let _ = l.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()));
+            l.SetWorkingDirectory(&HSTRING::from(dir.as_os_str())).map_err(fail)?;
         }
-        let _ = l.SetArguments(w!("--settings"));
-        let _ = l.SetIconLocation(&HSTRING::from(target.as_os_str()), 0);
-        let _ = l.SetDescription(w!("Lumen: desktop clock, launcher and clear taskbar"));
-        if let Ok(file) = l.cast::<IPersistFile>() {
-            if let Some(parent) = link.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = file.Save(&HSTRING::from(link.as_os_str()), true);
+        l.SetArguments(w!("--settings")).map_err(fail)?;
+        l.SetIconLocation(&HSTRING::from(target.as_os_str()), 0).map_err(fail)?;
+        l.SetDescription(w!("Lumen: desktop clock, launcher and clear taskbar")).map_err(fail)?;
+        let file: IPersistFile = l.cast().map_err(fail)?;
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
+        file.Save(&HSTRING::from(link.as_os_str()), true).map_err(fail)
     }
 }
 
@@ -331,5 +308,23 @@ fn uninstall(silent: bool) {
         .spawn();
     if !silent {
         message("Lumen has been removed.", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn picks_the_mode_from_the_arguments() {
+        assert_eq!(mode(&args(&["setup"]), "lumensetup"), Mode::Window { auto: false });
+        assert_eq!(mode(&args(&["setup", "/update"]), "lumensetup"), Mode::Window { auto: true });
+        assert_eq!(mode(&args(&["setup", "/S"]), "lumensetup"), Mode::Silent);
+        assert_eq!(mode(&args(&["setup"]), "uninstall"), Mode::Uninstall { silent: false });
+        assert_eq!(mode(&args(&["setup", "--uninstall", "--silent"]), "lumensetup"), Mode::Uninstall { silent: true });
     }
 }

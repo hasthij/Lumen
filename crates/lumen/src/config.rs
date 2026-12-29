@@ -6,6 +6,39 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::dock::config::DockConfig;
+
+/// The macOS-style bar along the top of the screen.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TopBarConfig {
+    /// "off" (always shown), "on" (hidden until the pointer reaches the top) or "smart" (hidden
+    /// while a window is maximized or lies under it).
+    pub autohide: String,
+    /// "#RRGGBB" behind the bar and its menus.
+    pub tint: String,
+    /// How much of the tint covers the desktop, 0-100.
+    pub opacity: u32,
+    /// Blur what is behind the bar.
+    pub blur: bool,
+    /// File, Edit and the other menus beside the app's name.
+    pub menus: bool,
+    pub search: bool,
+    pub battery_percent: bool,
+}
+
+impl TopBarConfig {
+    pub fn look(&self) -> crate::look::Look {
+        crate::look::Look::new(&self.tint, self.opacity, self.blur)
+    }
+}
+
+impl Default for TopBarConfig {
+    fn default() -> Self {
+        Self { autohide: "smart".into(), tint: crate::look::DARK_TINT.into(), opacity: 75, blur: true, menus: true, search: true, battery_percent: true }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -28,6 +61,8 @@ pub struct Config {
     pub taskbar: TaskbarConfig,
     pub island: IslandConfig,
     pub macnotif: MacNotifConfig,
+    pub dock: DockConfig,
+    pub topbar: TopBarConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +73,8 @@ pub struct Modules {
     pub taskbar: bool,
     pub island: bool,
     pub macnotif: bool,
+    pub dock: bool,
+    pub topbar: bool,
 }
 
 /// MacNotif: Mac-style notification stack in a screen corner.
@@ -393,13 +430,16 @@ pub struct TaskbarConfig {
     pub start: TaskbarLook,
     /// While Task View is open.
     pub task_view: TaskbarLook,
+    /// The Start menu itself (`start` above is the taskbar while it is open).
+    pub start_menu: TaskbarLook,
+    pub notifications: TaskbarLook,
 }
 
 impl Default for TaskbarConfig {
     fn default() -> Self {
         // Mirrors the TranslucentTB setup this replaces: clear, but normal in Task View.
         let normal = TaskbarLook { mode: "normal".into(), ..Default::default() };
-        Self { desktop: TaskbarLook::default(), maximized: TaskbarLook::default(), start: TaskbarLook::default(), task_view: normal }
+        Self { desktop: TaskbarLook::default(), maximized: TaskbarLook::default(), start: TaskbarLook::default(), task_view: normal.clone(), start_menu: normal.clone(), notifications: normal }
     }
 }
 
@@ -418,13 +458,15 @@ impl Default for Config {
             taskbar: TaskbarConfig::default(),
             island: IslandConfig::default(),
             macnotif: MacNotifConfig::default(),
+            dock: DockConfig::default(),
+            topbar: TopBarConfig::default(),
         }
     }
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { clock: true, launcher: true, taskbar: false, island: false, macnotif: false }
+        Self { clock: true, launcher: true, taskbar: false, island: false, macnotif: false, dock: false, topbar: false }
     }
 }
 
@@ -576,6 +618,7 @@ impl Config {
                     cfg.launcher.fill_defaults();
                     cfg.island.clamp();
                     cfg.macnotif.clamp();
+                    cfg.dock.clamp();
                     cfg.migrate_skins(&text);
                     cfg
                 }

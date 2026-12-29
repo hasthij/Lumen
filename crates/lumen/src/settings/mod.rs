@@ -3,9 +3,12 @@
 //! sliders preview live while dragged and are saved when released.
 
 mod canvas;
+mod dock;
+mod topbar;
 
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -17,21 +20,57 @@ use crate::launcher::editor::Editor;
 use crate::launcher::item::Kind;
 use crate::theme::{self, Theme};
 use canvas::{rgba, white, Align, Canvas, Color, Font, Rect};
+use dock::DockSlider;
+use topbar::TopSlider;
 
-const W: f32 = 960.0;
-const H: f32 = 680.0;
-const SIDEBAR: f32 = 208.0;
-const CONTENT_X: f32 = SIDEBAR + 28.0;
-const CONTENT_W: f32 = W - CONTENT_X - 32.0;
+// Layout and palette of the design lab (design-lab/settings-lab.html): icon rail, graphite,
+// mono accent, sharp corners, flat rows.
+const W: f32 = 1100.0;
+const H: f32 = 780.0;
+/// Width of the icon rail.
+const SIDEBAR: f32 = 88.0;
+const CONTENT_W: f32 = 920.0;
+const CONTENT_X: f32 = SIDEBAR + (W - SIDEBAR - CONTENT_W) / 2.0;
 /// Title and subtitle; pages with tabs add `TABS_H` below.
-const HEADER_H: f32 = 96.0;
-const TABS_H: f32 = 48.0;
-const CARD_RADIUS: f32 = 15.0;
-const CONTROL_RADIUS: f32 = 11.0;
-/// Height of a one-line card, and the distance to the next one.
+const HEADER_H: f32 = 108.0;
+const TABS_H: f32 = 52.0;
+const RADIUS: f32 = 4.0;
+const CONTROL_RADIUS: f32 = RADIUS * 0.7;
+/// Height of a one-line row; rows touch, separated by a hairline.
 const CARD_H: f32 = 68.0;
-const CARD_STEP: f32 = 74.0;
-const RIGHT: f32 = CONTENT_X + CONTENT_W - 18.0;
+const CARD_STEP: f32 = CARD_H;
+const RIGHT: f32 = CONTENT_X + CONTENT_W - 4.0;
+const SLIDER_W: f32 = 380.0;
+const SLIDER_GAP: f32 = 14.0;
+const VALUE_W: f32 = 56.0;
+const TRACK_W: f32 = SLIDER_W - SLIDER_GAP - VALUE_W;
+
+const BG: u32 = 0x0e0e10;
+const NAV: u32 = 0x08080a;
+const CARD: u32 = 0x19191c;
+const HI: u32 = 0x242428;
+const LINE: u32 = 0x2a2a2f;
+const TX: u32 = 0xf2f2f3;
+const MUT: u32 = 0xa3a3ab;
+/// The mono accent, and what is written on top of it.
+const ACCENT: u32 = TX;
+const ON_ACCENT: u32 = 0x111113;
+
+fn ink(hex: u32) -> Color {
+    let [r, g, b] = theme::rgb(hex);
+    rgba(r, g, b, 1.0)
+}
+
+/// A `0xRRGGBB` colour as GDI and DWM take it (`0x00BBGGRR`).
+const fn colorref(hex: u32) -> u32 {
+    (hex & 0x00_FF00) | (hex >> 16) | ((hex & 0xFF) << 16)
+}
+
+/// CSS `filter: brightness()`, for hovered controls.
+fn brighten(c: Color, by: f32) -> Color {
+    rgba((c.r * by).min(1.0), (c.g * by).min(1.0), (c.b * by).min(1.0), c.a)
+}
+
 /// Index of "Skin options" in the Skins page's tabs.
 const SKIN_OPTIONS_TAB: usize = 1;
 const TIMER_CARET: usize = 1;
@@ -48,6 +87,8 @@ pub enum Page {
     Island,
     MacNotif,
     Taskbar,
+    Dock,
+    TopBar,
     About,
 }
 
@@ -58,7 +99,9 @@ const PAGES: &[(Page, &str, char)] = &[
     (Page::Launcher, "Launcher", '\u{E721}'),
     (Page::Island, "Island", '\u{E7F4}'),
     (Page::MacNotif, "Notifications", '\u{EA8F}'),
-    (Page::Taskbar, "Taskbar",'\u{E7C4}'),
+    (Page::Taskbar, "Window blur",'\u{E7C4}'),
+    (Page::Dock, "Dock", '\u{E90E}'),
+    (Page::TopBar, "Top bar", '\u{E700}'),
     (Page::About, "About", '\u{E946}'),
 ];
 
@@ -73,6 +116,8 @@ impl Page {
             Page::Island => &["General", "Clipboard", "Sound", "Tabs", "Look", "Glass", "Motion"],
             Page::MacNotif => &["General", "Position", "Cards", "Glass", "Test"],
             Page::Taskbar => &["General", "Looks"],
+            Page::Dock => &["General", "Icons", "Windows", "Look"],
+            Page::TopBar => &["General", "Look"],
             Page::About => &[],
         }
     }
@@ -86,7 +131,13 @@ const SITUATIONS: &[(Sit, &str, &str)] = &[
     (Sit::TaskView, "Task View open", "All windows and desktops are showing"),
 ];
 
-const MODES: &[(&str, &str)] = &[("clear", "Clear"), ("tinted", "Tinted"), ("blur", "Blur"), ("normal", "Normal")];
+const MODES: &[(&str, &str)] = &[("normal", "Off"), ("clear", "Transparent"), ("tinted", "Tinted"), ("blur", "Blur"), ("acrylic", "Acrylic")];
+/// The Start menu and notification center take the same looks, without the tint-only one.
+const SURFACE_MODES: &[(&str, &str)] = &[("normal", "Off"), ("clear", "Transparent"), ("blur", "Blur"), ("acrylic", "Acrylic")];
+const SURFACES: &[(Sit, &str, &str)] = &[
+    (Sit::StartMenu, "Start menu", "The menu itself"),
+    (Sit::Notifications, "Notification center", "Notifications and calendar"),
+];
 
 /// Colour swatches offered in pickers: neutrals plus a spread of hues.
 const SWATCHES: &[u32] = &[0xFFFFFF, 0xC8C8C8, 0x000000, 0x6EA8FF, 0xB18CFF, 0xFF8FB3, 0xFF6B6B, 0xFFBF5E, 0x6FD39A, 0x5ED4E0];
@@ -97,6 +148,8 @@ pub enum Sit {
     Maximized,
     Start,
     TaskView,
+    StartMenu,
+    Notifications,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -135,6 +188,8 @@ enum Slider {
     TbOpacity(Sit),
     TbHue(Sit),
     TbLight(Sit),
+    Dock(DockSlider),
+    Top(TopSlider),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -206,6 +261,12 @@ enum Hit {
     QuitTtb,
     RestoreTaskbar,
     RestartExplorer,
+    DockSwitch(&'static str),
+    /// Which setting and its new value.
+    DockChoice(&'static str, &'static str),
+    TopBarSwitch(&'static str),
+    /// Which setting and its new value.
+    TopBarChoice(&'static str, &'static str),
 }
 
 /// What the app should do after a settings interaction.
@@ -400,6 +461,11 @@ impl Settings {
         self.cfg.skin_mut(&r)
     }
 
+    /// Goes to a page, at the tab it was last on.
+    pub fn show_page(&mut self, page: Page) {
+        self.show(page, self.tabs[page as usize]);
+    }
+
     pub fn focus(&self) {
         unsafe {
             if IsIconic(self.hwnd).as_bool() {
@@ -455,6 +521,8 @@ impl Settings {
             Sit::Maximized => &mut self.cfg.taskbar.maximized,
             Sit::Start => &mut self.cfg.taskbar.start,
             Sit::TaskView => &mut self.cfg.taskbar.task_view,
+            Sit::StartMenu => &mut self.cfg.taskbar.start_menu,
+            Sit::Notifications => &mut self.cfg.taskbar.notifications,
         }
     }
 
@@ -464,6 +532,8 @@ impl Settings {
             Sit::Maximized => &self.cfg.taskbar.maximized,
             Sit::Start => &self.cfg.taskbar.start,
             Sit::TaskView => &self.cfg.taskbar.task_view,
+            Sit::StartMenu => &self.cfg.taskbar.start_menu,
+            Sit::Notifications => &self.cfg.taskbar.notifications,
         }
     }
 
@@ -507,6 +577,8 @@ impl Settings {
             Slider::TbOpacity(s) => self.look(s).opacity,
             Slider::TbHue(s) => hsv_of(&self.look(s).color, [0.0; 3]).0 / 360.0,
             Slider::TbLight(s) => hsv_of(&self.look(s).color, [0.0; 3]).2,
+            Slider::Dock(s) => s.position(&self.cfg.dock),
+            Slider::Top(s) => s.position(&self.cfg.topbar),
         }
         .clamp(0.0, 1.0)
     }
@@ -575,6 +647,8 @@ impl Settings {
                 let (h, v) = if matches!(s, Slider::TbHue(_)) { (t * 360.0, v.max(0.2)) } else { (h, t) };
                 self.look_mut(sit).color = theme::to_hex(theme::hsv(h, 0.65, v));
             }
+            Slider::Dock(s) => s.set(&mut self.cfg.dock, t),
+            Slider::Top(s) => s.set(&mut self.cfg.topbar, t),
         }
     }
 
@@ -612,6 +686,8 @@ impl Settings {
             Slider::TintHue | Slider::ClockHue | Slider::TbHue(_) => "Hue".into(),
             Slider::TintLight | Slider::TbLight(_) => "Brightness".into(),
             Slider::ClockSat => "Saturation".into(),
+            Slider::Dock(s) => s.label(&self.cfg.dock),
+            Slider::Top(s) => s.label(&self.cfg.topbar),
         }
     }
 
@@ -668,8 +744,26 @@ impl Settings {
                     "taskbar" => self.cfg.modules.taskbar = !self.cfg.modules.taskbar,
                     "island" => self.cfg.modules.island = !self.cfg.modules.island,
                     "macnotif" => self.cfg.modules.macnotif = !self.cfg.modules.macnotif,
+                    "dock" => self.cfg.modules.dock = !self.cfg.modules.dock,
+                    "topbar" => self.cfg.modules.topbar = !self.cfg.modules.topbar,
                     _ => {}
                 }
+                self.commit_config();
+            }
+            Hit::DockSwitch(id) => {
+                dock::toggle(&mut self.cfg.dock, id);
+                self.commit_config();
+            }
+            Hit::DockChoice(id, value) => {
+                dock::choose(&mut self.cfg.dock, id, value);
+                self.commit_config();
+            }
+            Hit::TopBarSwitch(id) => {
+                topbar::toggle(&mut self.cfg.topbar, id);
+                self.commit_config();
+            }
+            Hit::TopBarChoice(id, value) => {
+                topbar::choose(&mut self.cfg.topbar, id, value);
                 self.commit_config();
             }
             Hit::MnCorner(c) => {
@@ -1227,44 +1321,14 @@ impl Settings {
     // ---- drawing -------------------------------------------------------------------
 
     fn accent(&self) -> Color {
-        let [r, g, b] = self.theme.accent;
-        rgba(r, g, b, 1.0)
+        ink(ACCENT)
     }
 
     fn draw(&mut self) {
         self.regions.clear();
-        let [tr, tg, tb] = self.theme.tint;
-        let strength = if self.backdrop { self.theme.strength } else { 1.0 };
-        // Sidebar: the theme tint over Mica. Content: a touch lighter, like Windows Settings.
-        self.canvas.fill(Rect::new(0.0, 0.0, W, H), 0.0, rgba(tr, tg, tb, strength * 0.85));
-        self.canvas.fill(Rect::new(SIDEBAR, 0.0, W - SIDEBAR, H), 0.0, white(0.03));
-
-        // App identity.
-        let c = &mut self.canvas;
-        c.fill(Rect::new(24.0, 26.0, 28.0, 28.0), 7.0, rgba(0.0, 0.0, 0.0, 1.0));
-        c.stroke(Rect::new(24.0, 26.0, 28.0, 28.0), 7.0, 1.0, white(0.18));
-        // Beam L mark (same 64-unit geometry as icon.rs and the island orb).
-        let k = 28.0 / 64.0;
-        c.fill(Rect::new(24.0 + 15.0 * k, 26.0 + 10.0 * k, 9.5 * k, 44.0 * k), 4.75 * k, white(1.0));
-        c.fill(Rect::new(24.0 + 15.0 * k, 26.0 + 44.5 * k, 34.0 * k, 9.5 * k), 4.75 * k, white(1.0));
-        c.circle(24.0 + 44.0 * k, 26.0 + 21.0 * k, 5.25 * k, white(1.0));
-        c.text("Lumen", Rect::new(62.0, 26.0, 150.0, 28.0), Font::Display, 15.0, 600, white(0.95), Align::Left);
-
-        let accent = self.accent();
-        for (i, (page, name, glyph)) in PAGES.iter().enumerate() {
-            let r = Rect::new(10.0, 76.0 + i as f32 * 38.0, SIDEBAR - 20.0, 34.0);
-            let selected = self.page == *page;
-            let hovered = self.hover == Some(Hit::Nav(*page));
-            if selected || hovered {
-                self.canvas.fill(r, CONTROL_RADIUS, white(if selected { 0.09 } else { 0.045 }));
-            }
-            self.canvas.glyph(*glyph, Rect::new(r.x + 12.0, r.y, 18.0, r.h), 15.0, if selected { accent } else { white(0.66) });
-            self.canvas.text(name, Rect::new(r.x + 41.0, r.y, r.w - 50.0, r.h), Font::Text, 13.5, if selected { 600 } else { 400 }, white(if selected { 0.96 } else { 0.66 }), Align::Left);
-            self.regions.push((r, Hit::Nav(*page)));
-        }
-
-        let foot = format!("v{} \u{B7} {:.1} MB", env!("CARGO_PKG_VERSION"), self.status.memory_mb);
-        self.canvas.text(&foot, Rect::new(24.0, H - 44.0, SIDEBAR - 40.0, 24.0), Font::Text, 11.5, 400, white(0.55), Align::Left);
+        self.canvas.fill(Rect::new(0.0, 0.0, W, H), 0.0, ink(BG));
+        self.canvas.fill(Rect::new(0.0, 0.0, SIDEBAR, H), 0.0, ink(NAV));
+        self.rail();
 
         let (title, subtitle) = match self.page {
             Page::General => ("General", "Startup and which modules are running"),
@@ -1273,11 +1337,13 @@ impl Settings {
             Page::Launcher => ("Launcher", "Search apps, files, settings and more"),
             Page::Island => ("Island", "Clipboard history and media, docked to a screen edge"),
             Page::MacNotif => ("Notifications", "macOS-style notification stack, in any corner"),
-            Page::Taskbar => ("Taskbar", "Clear or tinted taskbar, by situation"),
+            Page::Taskbar => ("Window blur", "Taskbar, Start menu and notification centre"),
+            Page::Dock => ("Dock", "Mac-style dock for your apps and windows"),
+            Page::TopBar => ("Top bar", "Mac-style menu bar with menus, clock and status"),
             Page::About => ("About", "Lumen"),
         };
-        self.canvas.text(title, Rect::new(CONTENT_X, 26.0, CONTENT_W, 40.0), Font::Display, 28.0, 600, white(0.96), Align::Left);
-        self.canvas.text(subtitle, Rect::new(CONTENT_X, 62.0, CONTENT_W, 20.0), Font::Text, 12.5, 400, white(0.55), Align::Left);
+        self.canvas.text(title, Rect::new(CONTENT_X, 28.0, CONTENT_W, 40.0), Font::Display, 30.0, 600, ink(TX), Align::Left);
+        self.canvas.text(subtitle, Rect::new(CONTENT_X, 70.0, CONTENT_W, 20.0), Font::Text, 14.0, 400, ink(MUT), Align::Left);
 
         self.tab_row();
         let fixed = self.regions.len();
@@ -1301,14 +1367,16 @@ impl Settings {
             Page::Island => self.page_island(top),
             Page::MacNotif => self.page_macnotif(top),
             Page::Taskbar => self.page_taskbar(top),
+            Page::Dock => self.page_dock(top),
+            Page::TopBar => self.page_topbar(top),
             Page::About => self.page_about(top),
         };
         // A quick fade-in when the page changes: a veil in the window's own colour that thins out.
         if self.page_fade < 1.0 {
             self.page_fade = (self.page_fade + 0.14).min(1.0);
-            let [tr, tg, tb] = self.theme.tint;
-            let veil = (1.0 - self.page_fade) * 0.9;
-            self.canvas.fill(Rect::new(SIDEBAR, header, W - SIDEBAR, H - header), 0.0, rgba(tr * 0.5, tg * 0.5, tb * 0.5, veil));
+            let mut veil = ink(BG);
+            veil.a = (1.0 - self.page_fade) * 0.9;
+            self.canvas.fill(Rect::new(SIDEBAR, header, W - SIDEBAR, H - header), 0.0, veil);
             self.animating = true;
         }
         self.canvas.unclip();
@@ -1321,91 +1389,97 @@ impl Settings {
         }));
     }
 
+    /// The icon rail: the brand mark, then one icon-over-name button per page.
+    fn rail(&mut self) {
+        let mark = Rect::new((SIDEBAR - 32.0) / 2.0, 12.0, 32.0, 32.0);
+        self.canvas.fill(mark, 9.0, rgba(0.0, 0.0, 0.0, 1.0));
+        self.canvas.circle(mark.x + 16.0, mark.y + 16.0, 6.0, white(1.0));
+        for (i, (page, name, glyph)) in PAGES.iter().enumerate() {
+            let r = Rect::new(8.0, 58.0 + i as f32 * 66.0, SIDEBAR - 16.0, 62.0);
+            let selected = self.page == *page;
+            let hovered = self.hover == Some(Hit::Nav(*page));
+            if selected || hovered {
+                self.canvas.fill(r, CONTROL_RADIUS, ink(if selected { HI } else { CARD }));
+            }
+            if selected {
+                self.canvas.fill(Rect::new(0.0, r.y + 16.0, 3.0, r.h - 32.0), 1.5, self.accent());
+            }
+            let color = ink(if selected || hovered { TX } else { MUT });
+            self.canvas.glyph(*glyph, Rect::new(r.x, r.y + 12.0, r.w, 20.0), 17.0, color);
+            self.canvas.text(name, Rect::new(r.x - 4.0, r.y + 36.0, r.w + 8.0, 16.0), Font::Text, 11.0, 400, color, Align::Center);
+            self.regions.push((r, Hit::Nav(*page)));
+        }
+    }
+
     /// The horizontal tabs of the current page.
     fn tab_row(&mut self) {
         let mut x = CONTENT_X;
         for (i, name) in self.page.tabs().iter().enumerate() {
             let selected = self.tab() == i;
             let hovered = self.hover == Some(Hit::Tab(i));
-            let r = Rect::new(x, HEADER_H, self.canvas.measure(name, Font::Text, 13.5, 600) + 28.0, 34.0);
-            if selected || hovered {
-                self.canvas.fill(r, CONTROL_RADIUS, white(if selected { 0.09 } else { 0.045 }));
+            let r = Rect::new(x, HEADER_H, self.canvas.measure(name, Font::Text, 14.0, 400) + 32.0, 36.0);
+            if selected {
+                self.canvas.fill(r, CONTROL_RADIUS, ink(HI));
             }
-            self.canvas.text(name, r, Font::Text, 13.5, if selected { 600 } else { 400 }, white(if selected { 0.96 } else { 0.66 }), Align::Center);
+            self.canvas.text(name, r, Font::Text, 14.0, 400, ink(if selected || hovered { TX } else { MUT }), Align::Center);
             self.regions.push((r, Hit::Tab(i)));
             x += r.w + 4.0;
         }
     }
 
     fn section(&mut self, label: &str, y: f32) -> f32 {
-        self.canvas.text(label, Rect::new(CONTENT_X, y, CONTENT_W, 28.0), Font::Text, 13.0, 600, white(0.85), Align::Left);
+        self.canvas.text(label, Rect::new(CONTENT_X + 4.0, y + 4.0, CONTENT_W, 24.0), Font::Text, 13.0, 400, ink(MUT), Align::Left);
         y + 32.0
     }
 
-    /// A Windows-Settings-style card with an icon, title and description.
-    fn card(&mut self, y: f32, h: f32, glyph: Option<(char, Option<Kind>)>, title: &str, desc: &str) -> Rect {
+    /// A flat settings row: a hairline on top, then the title and description.
+    fn card(&mut self, y: f32, h: f32, title: &str, desc: &str) -> Rect {
         let r = Rect::new(CONTENT_X, y, CONTENT_W, h);
-        self.canvas.fill(r, CARD_RADIUS, white(0.045));
-        let head_h = h.min(68.0);
-        let mut tx = r.x + 18.0;
-        if let Some((g, kind)) = glyph {
-            match kind {
-                Some(k) => {
-                    let [cr, cg, cb] = k.tint();
-                    let tile = Rect::new(r.x + 16.0, y + (head_h - 32.0) / 2.0, 32.0, 32.0);
-                    self.canvas.fill(tile, 8.0, rgba(cr, cg, cb, 0.24));
-                    let mix = |v: f32| v + (1.0 - v) * 0.45;
-                    self.canvas.glyph(g, tile, 15.0, rgba(mix(cr), mix(cg), mix(cb), 1.0));
-                    tx = r.x + 62.0;
-                }
-                None => {
-                    self.canvas.glyph(g, Rect::new(r.x + 18.0, y, 22.0, head_h), 17.0, white(0.9));
-                    tx = r.x + 56.0;
-                }
-            }
-        }
+        self.canvas.fill(Rect::new(r.x, y, r.w, 1.0), 0.0, ink(LINE));
+        let head_h = h.min(CARD_H);
+        let tx = r.x + 4.0;
         if !title.is_empty() {
             if desc.is_empty() {
-                self.canvas.text(title, Rect::new(tx, y, 380.0, head_h), Font::Text, 14.0, 400, white(0.95), Align::Left);
+                self.canvas.text(title, Rect::new(tx, y, 420.0, head_h), Font::Text, 14.0, 400, ink(TX), Align::Left);
             } else {
-                self.canvas.text(title, Rect::new(tx, y + head_h / 2.0 - 20.0, 400.0, 20.0), Font::Text, 14.0, 400, white(0.95), Align::Left);
-                self.canvas.text(desc, Rect::new(tx, y + head_h / 2.0, 420.0, 18.0), Font::Text, 12.0, 400, white(0.6), Align::Left);
+                self.canvas.text(title, Rect::new(tx, y + head_h / 2.0 - 20.0, 440.0, 20.0), Font::Text, 14.0, 400, ink(TX), Align::Left);
+                self.canvas.text(desc, Rect::new(tx, y + head_h / 2.0 + 1.0, 480.0, 18.0), Font::Text, 13.0, 400, ink(MUT), Align::Left);
             }
         }
         r
     }
 
     /// A one-line card with a switch; returns the y of the next card.
-    fn toggle_card(&mut self, y: f32, glyph: char, title: &str, desc: &str, on: bool, hit: Hit) -> f32 {
-        self.card(y, CARD_H, Some((glyph, None)), title, desc);
-        self.toggle(RIGHT, y + CARD_H / 2.0, on, hit, true);
+    fn toggle_card(&mut self, y: f32, title: &str, desc: &str, on: bool, hit: Hit) -> f32 {
+        self.card(y, CARD_H, title, desc);
+        self.toggle(RIGHT, y + CARD_H / 2.0, on, hit);
         y + CARD_STEP
     }
 
     /// A one-line card with a slider and its value; returns the y of the next card.
-    fn slider_card(&mut self, y: f32, glyph: char, title: &str, desc: &str, s: Slider) -> f32 {
-        self.card(y, CARD_H, Some((glyph, None)), title, desc);
+    fn slider_card(&mut self, y: f32, title: &str, desc: &str, s: Slider) -> f32 {
+        self.card(y, CARD_H, title, desc);
         let rail = (s == Slider::IslandHue).then(Self::hue_rail);
-        self.slider(RIGHT - 306.0, y + CARD_H / 2.0, 240.0, s, rail.as_deref());
+        self.slider(RIGHT - SLIDER_W, y + CARD_H / 2.0, TRACK_W, s, rail.as_deref());
         if rail.is_none() {
             let value = self.slider_label(s);
-            self.canvas.text(&value, Rect::new(RIGHT - 58.0, y + 16.0, 58.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
+            self.canvas.text(&value, Rect::new(RIGHT - VALUE_W, y + 16.0, VALUE_W, 36.0), Font::Text, 14.0, 400, ink(TX), Align::Right);
         }
         y + CARD_STEP
     }
 
     /// A one-line card with a row of choices; `current` is the id of the selected one.
-    fn choice_card(&mut self, y: f32, glyph: char, title: &str, desc: &str, options: &[(&'static str, &str)], current: &str, hit: fn(&'static str) -> Hit) -> f32 {
-        self.card(y, CARD_H, Some((glyph, None)), title, desc);
+    fn choice_card(&mut self, y: f32, title: &str, desc: &str, options: &[(&'static str, &str)], current: &str, hit: fn(&'static str) -> Hit) -> f32 {
+        self.card(y, CARD_H, title, desc);
         let opts: Vec<(&str, Hit)> = options.iter().map(|(id, name)| (*name, hit(id))).collect();
         let selected = options.iter().position(|(id, _)| *id == current).unwrap_or(usize::MAX);
         self.segmented(RIGHT, y + CARD_H / 2.0, &opts, selected);
         y + CARD_STEP
     }
 
-    /// Windows 11 toggle switch, right-aligned at `right`.
-    fn toggle(&mut self, right: f32, cy: f32, on: bool, hit: Hit, label: bool) -> Rect {
-        let r = Rect::new(right - 42.0, cy - 12.0, 42.0, 24.0);
+    /// Square switch, right-aligned at `right`.
+    fn toggle(&mut self, right: f32, cy: f32, on: bool, hit: Hit) -> Rect {
+        let r = Rect::new(right - 46.0, cy - 13.0, 46.0, 26.0);
         let hovered = self.hover.as_ref() == Some(&hit);
         // Ease the knob toward its target; the first sighting starts in place (no animation).
         let target = if on { 1.0 } else { 0.0 };
@@ -1418,92 +1492,83 @@ impl Settings {
             *t = target;
         }
         let t = *t;
-        let a = self.accent();
-        let lerp = |x: f32, y: f32| x + (y - x) * t;
-        // Track: outline fades into the accent fill as the knob travels.
-        let fill = rgba(lerp(0.0, a.r), lerp(0.0, a.g), lerp(0.0, a.b), lerp(if hovered { 0.06 } else { 0.0 }, 1.0));
-        self.canvas.fill(r, 12.0, fill);
-        self.canvas.stroke(r, 12.0, 1.0, white(0.6 * (1.0 - t)));
-        let knob = if hovered { 1.0 } else { 0.0 };
-        let radius = lerp(6.5 + knob, 8.0 + knob);
-        let color = rgba(lerp(0.8, 0.0), lerp(0.8, 0.0), lerp(0.8, 0.0), lerp(0.8, 0.85));
-        self.canvas.circle(r.x + lerp(12.0, 30.0), cy, radius, color);
-        let mut hit_rect = r;
-        if label {
-            self.canvas.text(if on { "On" } else { "Off" }, Rect::new(r.x - 44.0, cy - 10.0, 34.0, 20.0), Font::Text, 13.0, 400, white(0.9), Align::Right);
-            hit_rect = Rect::new(r.x - 48.0, r.y - 4.0, r.w + 48.0, r.h + 8.0);
-        }
-        self.regions.push((hit_rect, hit));
+        let mix = |a: Color, b: Color| rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0);
+        let fill = mix(ink(HI), self.accent());
+        self.canvas.fill(r, 6.0, if hovered { brighten(fill, 1.12) } else { fill });
+        let knob = Rect::new(r.x + 4.0 + 20.0 * t, r.y + 4.0, 18.0, 18.0);
+        self.canvas.fill(knob, 3.0, mix(ink(MUT), ink(ON_ACCENT)));
+        self.regions.push((r, hit));
         r
     }
 
     fn button(&mut self, right: f32, cy: f32, text: &str, hit: Hit) -> f32 {
-        let w = self.canvas.measure(text, Font::Text, 13.0, 400) + 28.0;
-        let r = Rect::new(right - w, cy - 16.0, w, 32.0);
+        let primary = hit == Hit::CheckUpdate;
+        let weight = if primary { 600 } else { 400 };
+        let w = self.canvas.measure(text, Font::Text, 14.0, weight) + 36.0;
+        let r = Rect::new(right - w, cy - 18.0, w, 36.0);
+        let fill = if primary { self.accent() } else { ink(HI) };
         let hovered = self.hover.as_ref() == Some(&hit);
-        self.canvas.fill(r, CONTROL_RADIUS, white(if hovered { 0.135 } else { 0.09 }));
-        self.canvas.text(text, r, Font::Text, 13.0, 400, white(0.92), Align::Center);
+        self.canvas.fill(r, CONTROL_RADIUS, if hovered { brighten(fill, 1.12) } else { fill });
+        self.canvas.text(text, r, Font::Text, 14.0, weight, ink(if primary { ON_ACCENT } else { TX }), Align::Center);
         self.regions.push((r, hit));
         r.x
     }
 
-    /// Segmented control (like Windows' radio-button rows), right-aligned.
+    /// Segmented control, right-aligned.
     fn segmented(&mut self, right: f32, cy: f32, options: &[(&str, Hit)], selected: usize) {
-        let widths: Vec<f32> = options.iter().map(|(t, _)| self.canvas.measure(t, Font::Text, 12.5, 500) + 26.0).collect();
-        let total: f32 = widths.iter().sum::<f32>() + 8.0;
-        let outer = Rect::new(right - total, cy - 17.0, total, 34.0);
-        self.canvas.fill(outer, CONTROL_RADIUS, white(0.045));
-        let mut x = outer.x + 4.0;
+        let widths: Vec<f32> = options.iter().map(|(t, _)| self.canvas.measure(t, Font::Text, 13.0, 400) + 26.0).collect();
+        let total: f32 = widths.iter().sum::<f32>() + 6.0 + 2.0 * (options.len() as f32 - 1.0);
+        let outer = Rect::new(right - total, cy - 18.0, total, 36.0);
+        self.canvas.fill(outer, CONTROL_RADIUS, ink(BG));
+        let mut x = outer.x + 3.0;
         for (i, ((text, hit), w)) in options.iter().zip(&widths).enumerate() {
-            let r = Rect::new(x, cy - 13.0, *w, 26.0);
+            let r = Rect::new(x, cy - 15.0, *w, 30.0);
             let hov = self.hover.as_ref() == Some(hit);
             if i == selected {
-                self.canvas.fill(r, CONTROL_RADIUS - 3.0, white(0.135));
-            } else if hov {
-                self.canvas.fill(r, CONTROL_RADIUS - 3.0, white(0.05));
+                self.canvas.fill(r, RADIUS * 0.55, ink(HI));
             }
-            self.canvas.text(text, r, Font::Text, 12.5, if i == selected { 600 } else { 400 }, white(if i == selected { 0.97 } else { 0.75 }), Align::Center);
+            self.canvas.text(text, r, Font::Text, 13.0, 400, ink(if i == selected || hov { TX } else { MUT }), Align::Center);
             self.regions.push((r, hit.clone()));
-            x += w;
+            x += w + 2.0;
         }
     }
 
-    /// Horizontal slider. `track` paints the rail (e.g. a hue gradient) when given colours.
+    /// The "railing" slider: a bordered rail with a tall thumb. `rail` paints the inside of
+    /// the rail (e.g. a hue gradient) when given colours, instead of the value fill.
     fn slider(&mut self, x: f32, cy: f32, w: f32, s: Slider, rail: Option<&[Color]>) {
         let t = self.slider_value(s);
-        let track = Rect::new(x, cy - 2.0, w, 4.0);
+        let track = Rect::new(x, cy - 5.0, w, 10.0);
+        self.canvas.fill(track, 5.0, ink(BG));
+        let kx = x + w * t;
         match rail {
             Some(colors) if colors.len() > 1 => {
                 let n = colors.len() - 1;
-                let seg = w / n as f32;
+                let seg = (w - 6.0) / n as f32;
                 for (i, c) in colors.iter().take(n).enumerate() {
-                    self.canvas.fill(Rect::new(x + i as f32 * seg, cy - 3.0, seg + 0.5, 6.0), 0.0, *c);
+                    self.canvas.fill(Rect::new(x + 3.0 + i as f32 * seg, cy - 2.0, seg + 0.5, 4.0), 0.0, *c);
                 }
             }
             _ => {
-                self.canvas.fill(track, 2.0, white(0.25));
-                self.canvas.fill(Rect::new(x, cy - 2.0, w * t, 4.0), 2.0, self.accent());
+                let filled = (w * t - 6.0).max(0.0);
+                self.canvas.fill(Rect::new(x + 3.0, cy - 2.0, filled, 4.0), 2.0, self.accent());
             }
         }
-        let kx = x + w * t;
+        self.canvas.stroke(track, 5.0, 1.0, ink(LINE));
         let active = self.dragging.map(|d| d.0) == Some(s) || matches!(&self.hover, Some(Hit::Slider(h, _)) if *h == s);
-        self.canvas.circle(kx, cy, 10.0, rgba(0.27, 0.27, 0.29, 1.0));
-        self.canvas.stroke(Rect::new(kx - 10.0, cy - 10.0, 20.0, 20.0), 10.0, 1.0, white(0.12));
-        self.canvas.circle(kx, cy, if active { 6.5 } else { 5.0 }, self.accent());
-        let hit_rect = Rect::new(x - 10.0, cy - 14.0, w + 20.0, 28.0);
+        let thumb = Rect::new(kx - 5.0, cy - 11.0, 10.0, 22.0);
+        self.canvas.fill(Rect::new(thumb.x, thumb.y + 1.0, thumb.w, thumb.h), RADIUS, rgba(0.0, 0.0, 0.0, 0.45));
+        self.canvas.fill(thumb, RADIUS, if active { white(1.0) } else { ink(TX) });
+        let hit_rect = Rect::new(x - 10.0, cy - 18.0, w + 20.0, 36.0);
         self.regions.push((hit_rect, Hit::Slider(s, Rect::new(x, hit_rect.y, w, hit_rect.h))));
     }
 
     /// A labelled slider row inside a card: label left, slider and value right.
     fn slider_row(&mut self, y: f32, label: &str, s: Slider, rail: Option<&[Color]>) {
-        self.canvas.text(label, Rect::new(CONTENT_X + 56.0, y, 200.0, 36.0), Font::Text, 13.0, 400, white(0.8), Align::Left);
+        self.canvas.text(label, Rect::new(CONTENT_X + 4.0, y, 200.0, 36.0), Font::Text, 13.0, 400, ink(MUT), Align::Left);
         let value = self.slider_label(s);
-        let show_value = value.ends_with('%');
-        let w = 300.0;
-        let x = RIGHT - w - if show_value { 56.0 } else { 0.0 };
-        self.slider(x, y + 18.0, w, s, rail);
-        if show_value {
-            self.canvas.text(&value, Rect::new(RIGHT - 48.0, y, 48.0, 36.0), Font::Text, 13.0, 500, white(0.9), Align::Right);
+        self.slider(RIGHT - SLIDER_W, y + 18.0, TRACK_W, s, rail);
+        if value.ends_with('%') {
+            self.canvas.text(&value, Rect::new(RIGHT - VALUE_W, y, VALUE_W, 36.0), Font::Text, 14.0, 400, ink(TX), Align::Right);
         }
     }
 
@@ -1528,24 +1593,26 @@ impl Settings {
     fn page_general(&mut self, mut y: f32) -> f32 {
         match self.tab() {
             0 => {
-                let modules: [(&'static str, char, &str, &str, bool); 5] = [
-                    ("clock", '\u{E8B7}', "Skins", "Rainmeter skins on your desktop", self.cfg.modules.clock),
-                    ("launcher", '\u{E721}', "Launcher", "PowerToys Run replacement", self.cfg.modules.launcher),
-                    ("island", '\u{E7F4}', "Island", "Clipboard history and media dock", self.cfg.modules.island),
-                    ("macnotif", '\u{EA8F}', "Notifications", "macOS-style notification stack", self.cfg.modules.macnotif),
-                    ("taskbar", '\u{E7C4}', "Clear taskbar", "TranslucentTB replacement", self.cfg.modules.taskbar),
+                let modules: [(&'static str, &str, &str, bool); 7] = [
+                    ("clock", "Skins", "Rainmeter skins on your desktop", self.cfg.modules.clock),
+                    ("launcher", "Launcher", "PowerToys Run replacement", self.cfg.modules.launcher),
+                    ("island", "Island", "Clipboard history and media dock", self.cfg.modules.island),
+                    ("macnotif", "Notifications", "macOS-style notification stack", self.cfg.modules.macnotif),
+                    ("taskbar", "Window blur", "Taskbar, Start menu, notifications", self.cfg.modules.taskbar),
+                    ("dock", "Dock", "Mac-style dock for your apps", self.cfg.modules.dock),
+                    ("topbar", "Top bar", "Mac-style menu bar with clock and status", self.cfg.modules.topbar),
                 ];
-                for (id, g, name, desc, on) in modules {
-                    y = self.toggle_card(y, g, name, desc, on, Hit::Module(id));
+                for (id, name, desc, on) in modules {
+                    y = self.toggle_card(y, name, desc, on, Hit::Module(id));
                 }
                 y
             }
             1 => {
-                y = self.toggle_card(y, '\u{E7E8}', "Start with Windows", "Open Lumen when you sign in", self.status.autostart, Hit::Autostart);
-                self.toggle_card(y, '\u{E7FC}', "Pause in fullscreen", "Hide the island, notifications and skins while a game is fullscreen", self.cfg.pause_in_fullscreen, Hit::PauseInFullscreen)
+                y = self.toggle_card(y, "Start with Windows", "Open Lumen when you sign in", self.status.autostart, Hit::Autostart);
+                self.toggle_card(y, "Pause in fullscreen", "Hide the island, notifications and skins while a game is fullscreen", self.cfg.pause_in_fullscreen, Hit::PauseInFullscreen)
             }
             _ => {
-                self.card(y, CARD_H, Some(('\u{E9D9}', None)), "Logs and settings file", "For when something looks wrong");
+                self.card(y, CARD_H, "Logs and settings file", "For when something looks wrong");
                 let x = self.button(RIGHT, y + 34.0, "Open log folder", Hit::OpenLog);
                 self.button(x - 8.0, y + 34.0, "Open settings file", Hit::OpenConfig);
                 y + CARD_STEP
@@ -1559,13 +1626,13 @@ impl Settings {
 
     fn appearance_backdrop(&mut self, y: f32) -> f32 {
         let current = self.cfg.appearance.backdrop.clone();
-        let y = self.choice_card(y, '\u{E81E}', "Material", "Mica is nearly free; Acrylic blurs live", theme::BACKDROPS, &current, Hit::Backdrop);
-        self.slider_card(y, '\u{E793}', "Tint strength", "0% shows pure Mica, 100% is a solid colour", Slider::Strength)
+        let y = self.choice_card(y, "Material", "Mica is nearly free; Acrylic blurs live", theme::BACKDROPS, &current, Hit::Backdrop);
+        self.slider_card(y, "Tint strength", "0% shows pure Mica, 100% is a solid colour", Slider::Strength)
     }
 
     fn appearance_theme(&mut self, mut y: f32) -> f32 {
-        let card = self.card(y, 150.0, Some(('\u{E790}', None)), "Colour", "Tints the Mica backdrop of the launcher and this window");
-        let mut x = card.x + 74.0;
+        let card = self.card(y, 150.0, "Colour", "Tints the backdrop of the launcher");
+        let mut x = card.x + 30.0;
         let cy = y + 100.0;
         for (id, name, tint, accent) in theme::PRESETS {
             let t = theme::resolve(&crate::config::Appearance { theme: (*id).into(), ..self.cfg.appearance.clone() });
@@ -1590,16 +1657,16 @@ impl Settings {
             self.regions.push((r, hit));
             x += 66.0;
         }
-        y += 156.0;
+        y += 150.0;
 
-        self.card(y, 142.0, Some(('\u{E771}', None)), "Custom colour", "Adjusting these switches to a custom theme");
+        self.card(y, 142.0, "Custom colour", "Adjusting these switches to a custom theme");
         let rail = Self::hue_rail();
         self.slider_row(y + 64.0, "Hue", Slider::TintHue, Some(&rail));
         let tint = theme::parse_hex(&self.cfg.appearance.tint).unwrap_or([0.12; 3]);
         let (h, _, _) = theme::to_hsv(tint);
         let dark: Vec<Color> = (0..=4).map(|i| { let c = theme::hsv(h, 0.6, i as f32 * 0.1); rgba(c[0], c[1], c[2], 1.0) }).collect();
         self.slider_row(y + 98.0, "Brightness", Slider::TintLight, Some(&dark));
-        y + 146.0
+        y + 142.0
     }
 
     /// The skin library (a folder tree like Rainmeter's manager) and the options of the selected skin.
@@ -1612,13 +1679,13 @@ impl Settings {
     }
 
     fn skin_library(&mut self, mut y: f32) -> f32 {
-        y = self.toggle_card(y, '\u{E8B7}', "Show skins", "Master switch for every skin below", self.cfg.modules.clock, Hit::Module("clock"));
+        y = self.toggle_card(y, "Show skins", "Master switch for every skin below", self.cfg.modules.clock, Hit::Module("clock"));
         let dir = match &self.notice {
             Some(notice) => notice.clone(),
             None if self.status.skins_dir.is_empty() => "Rainmeter's Skins folder wasn't found".to_string(),
             None => self.status.skins_dir.clone(),
         };
-        self.card(y, CARD_H, Some(('\u{E838}', None)), "Skins folder", &dir);
+        self.card(y, CARD_H, "Skins folder", &dir);
         let x = self.button(RIGHT, y + 34.0, "Open", Hit::OpenSkins);
         let x = self.button(x - 8.0, y + 34.0, "Refresh", Hit::RefreshSkins);
         self.button(x - 8.0, y + 34.0, "Import", Hit::ImportSkin);
@@ -1650,7 +1717,7 @@ impl Settings {
         let mut rows = Vec::new();
         flatten(&self.tree, 0, &self.expanded, &mut rows);
         if rows.is_empty() {
-            self.card(y, 60.0, Some(('\u{E783}', None)), "No skins found", "Install skins in Rainmeter's Skins folder, then press Refresh");
+            self.card(y, 60.0, "No skins found", "Install skins in Rainmeter's Skins folder, then press Refresh");
             y += 64.0;
         }
         for row in rows {
@@ -1660,9 +1727,12 @@ impl Settings {
                 Some((path, open)) => {
                     let hit = Hit::Expand(path.clone());
                     let hov = self.hover.as_ref() == Some(&hit);
-                    self.canvas.fill(r, CONTROL_RADIUS, white(if hov { 0.07 } else { 0.045 }));
+                    self.canvas.fill(Rect::new(r.x, y, r.w, 1.0), 0.0, ink(LINE));
+                    if hov {
+                        self.canvas.fill(r, CONTROL_RADIUS, ink(CARD));
+                    }
                     self.canvas.glyph(if *open { '\u{E70D}' } else { '\u{E76C}' }, Rect::new(r.x + 12.0 + indent, y, 18.0, 40.0), 11.0, white(0.7));
-                    self.canvas.glyph('\u{E8B7}', Rect::new(r.x + 34.0 + indent, y, 22.0, 40.0), 15.0, rgba(0.94, 0.62, 0.15, 1.0));
+                    self.canvas.glyph('\u{E8B7}', Rect::new(r.x + 34.0 + indent, y, 22.0, 40.0), 15.0, ink(MUT));
                     self.canvas.text(&row.name, Rect::new(r.x + 64.0 + indent, y, CONTENT_W - 120.0, 40.0), Font::Text, 13.5, 500, white(0.92), Align::Left);
                     self.regions.push((r, hit));
                 }
@@ -1671,12 +1741,14 @@ impl Settings {
                     let selected = on && self.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&row.rel));
                     let select = Hit::SelectSkin(row.rel.clone());
                     let hov = self.hover.as_ref() == Some(&select);
-                    self.canvas.fill(r, CONTROL_RADIUS, white(if selected { 0.1 } else if hov { 0.07 } else { 0.035 }));
+                    self.canvas.fill(Rect::new(r.x, y, r.w, 1.0), 0.0, ink(LINE));
+                    if selected || hov {
+                        self.canvas.fill(r, CONTROL_RADIUS, ink(if selected { HI } else { CARD }));
+                    }
                     if selected {
                         self.canvas.fill(Rect::new(r.x, y + 10.0, 3.0, 20.0), 1.5, self.accent());
                     }
-                    self.canvas.glyph('\u{E7C3}', Rect::new(r.x + 36.0 + indent, y, 22.0, 40.0), 14.0, white(if on { 0.95 } else { 0.5 }));
-                    self.canvas.text(&row.name, Rect::new(r.x + 66.0 + indent, y, CONTENT_W - 190.0, 40.0), Font::Text, 13.5, 400, white(if on { 0.97 } else { 0.7 }), Align::Left);
+                    self.canvas.text(&row.name, Rect::new(r.x + 36.0 + indent, y, CONTENT_W - 190.0, 40.0), Font::Text, 13.5, 400, white(if on { 0.97 } else { 0.7 }), Align::Left);
                     if let Some((_, note)) = self.status.skin_notes.iter().find(|(k, _)| k.eq_ignore_ascii_case(&row.rel)) {
                         if !note.is_empty() && on {
                             let tag = Rect::new(RIGHT - 120.0, y + 11.0, 66.0, 18.0);
@@ -1685,13 +1757,13 @@ impl Settings {
                         }
                     }
                     self.regions.push((r, select));
-                    self.toggle(RIGHT, y + 20.0, on, Hit::SkinToggle(row.rel.clone()), false);
+                    self.toggle(RIGHT, y + 20.0, on, Hit::SkinToggle(row.rel.clone()));
                     if selected {
                         self.button(RIGHT - 130.0, y + 20.0, "Options", Hit::Tab(SKIN_OPTIONS_TAB));
                     }
                 }
             }
-            y += 44.0;
+            y += 40.0;
         }
         y
     }
@@ -1699,7 +1771,7 @@ impl Settings {
     /// The options of the skin selected in the library.
     fn skin_options(&mut self, mut y: f32) -> f32 {
         let Some(rel) = self.selected.clone().filter(|r| self.cfg.skin(r).is_some_and(|k| k.enabled)) else {
-            self.card(y, CARD_H, Some(('\u{E8B7}', None)), "No skin selected", "Turn a skin on in the library to change its size, colour and place");
+            self.card(y, CARD_H, "No skin selected", "Turn a skin on in the library to change its size, colour and place");
             self.button(RIGHT, y + 34.0, "Open library", Hit::Tab(0));
             return y + CARD_STEP;
         };
@@ -1711,18 +1783,18 @@ impl Settings {
         } else {
             (note, rgba(0.98, 0.76, 0.45, 1.0))
         };
-        self.card(y, 68.0, Some(('\u{E73E}', None)), "Compatibility", "Lumen draws text and shapes, and time. More meters are coming");
+        self.card(y, 68.0, "Compatibility", "Lumen draws text and shapes, and time. More meters are coming");
         self.canvas.text(&state, Rect::new(RIGHT - 320.0, y, 320.0, 68.0), Font::Text, 12.5, 400, color, Align::Right);
         y += CARD_STEP;
 
         let moving = self.is_moving(&rel);
-        self.card(y, CARD_H, Some(('\u{E7C2}', None)), "Move on the desktop", if moving { "Drag the skin on your desktop, then press Done. Other skins can move too" } else { "Lets you drag this skin to a new spot" });
+        self.card(y, CARD_H, "Move on the desktop", if moving { "Drag the skin on your desktop, then press Done. Other skins can move too" } else { "Lets you drag this skin to a new spot" });
         let x = self.button(RIGHT, y + 34.0, if moving { "Done" } else { "Move" }, Hit::MoveClock);
         self.button(x - 8.0, y + 34.0, "Reset all", Hit::ResetClock);
         y += CARD_STEP;
-        y = self.slider_card(y, '\u{E740}', "Size", "Scales the whole skin", Slider::ClockSize);
-        y = self.slider_card(y, '\u{E793}', "Opacity", "How see-through the skin is", Slider::ClockOpacity);
-        self.card(y, 68.0, Some(('\u{E823}', None)), "Time format", "For skins that show the time");
+        y = self.slider_card(y, "Size", "Scales the whole skin", Slider::ClockSize);
+        y = self.slider_card(y, "Opacity", "How see-through the skin is", Slider::ClockOpacity);
+        self.card(y, 68.0, "Time format", "For skins that show the time");
         let sel = match self.sel().hour24 {
             None => 0,
             Some(false) => 1,
@@ -1732,9 +1804,9 @@ impl Settings {
         y += CARD_STEP;
 
         // Colour: skin default, swatches, then hue and saturation for anything else.
-        self.card(y, 172.0, Some(('\u{E771}', None)), "Colour", "Text and lines");
+        self.card(y, 172.0, "Colour", "Text and lines");
         let current = theme::parse_hex(&self.sel().color);
-        let mut x = CONTENT_X + 74.0;
+        let mut x = CONTENT_X + 18.0;
         let cy = y + 84.0;
         self.swatch(x, cy, rgba(0.5, 0.5, 0.5, 1.0), current.is_none(), Hit::ClockColor(None));
         self.canvas.text("Skin", Rect::new(x - 20.0, cy + 14.0, 40.0, 16.0), Font::Text, 10.0, 400, white(0.6), Align::Center);
@@ -1750,14 +1822,14 @@ impl Settings {
         let (h, _, _) = theme::to_hsv(current.unwrap_or([1.0; 3]));
         let sats: Vec<Color> = (0..=4).map(|i| { let c = theme::hsv(h, i as f32 * 0.25, 1.0); rgba(c[0], c[1], c[2], 1.0) }).collect();
         self.slider_row(y + 134.0, "Saturation", Slider::ClockSat, Some(&sats));
-        y + 176.0
+        y + 172.0
     }
 
     /// Settings shared by every skin.
     fn skin_behaviour(&mut self, mut y: f32) -> f32 {
-        y = self.toggle_card(y, '\u{E80A}', "Snap to grid", "While you drag, skins lock onto a grid, the centre and the edges", self.cfg.skin_grid, Hit::SkinGrid);
-        y = self.toggle_card(y, '\u{E774}', "Skins can use the internet", "Weather and news skins download pages; off keeps them offline", self.cfg.skin_web, Hit::SkinWeb);
-        self.card(y, 68.0, Some(('\u{E72C}', None)), "Reload skins", "Edits to skin files also reload on their own within a minute");
+        y = self.toggle_card(y, "Snap to grid", "While you drag, skins lock onto a grid, the centre and the edges", self.cfg.skin_grid, Hit::SkinGrid);
+        y = self.toggle_card(y, "Skins can use the internet", "Weather and news skins download pages; off keeps them offline", self.cfg.skin_web, Hit::SkinWeb);
+        self.card(y, 68.0, "Reload skins", "Edits to skin files also reload on their own within a minute");
         let x = self.button(RIGHT, y + 34.0, "Reload", Hit::ReloadSkin);
         if let Some(note) = self.notice.clone() {
             // A green check and the word, to the left of the button.
@@ -1781,35 +1853,35 @@ impl Settings {
 
     fn island_general(&mut self, mut y: f32) -> f32 {
         let side = self.cfg.island.side.clone();
-        y = self.toggle_card(y, '\u{E7F4}', "Island", "Hidden until the cursor reaches the screen edge", self.cfg.modules.island, Hit::Module("island"));
-        y = self.choice_card(y, '\u{E7C9}', "Dock side", "Which screen edge it grows from", &[("left", "Left"), ("top", "Top"), ("right", "Right")], &side, Hit::IslandSide);
-        self.slider_card(y, '\u{E740}', "Size", "Scales the whole island, text and art", Slider::IslandScale)
+        y = self.toggle_card(y, "Island", "Hidden until the cursor reaches the screen edge", self.cfg.modules.island, Hit::Module("island"));
+        y = self.choice_card(y, "Dock side", "Which screen edge it grows from", &[("left", "Left"), ("top", "Top"), ("right", "Right")], &side, Hit::IslandSide);
+        self.slider_card(y, "Size", "Scales the whole island, text and art", Slider::IslandScale)
     }
 
     fn island_clipboard(&mut self, mut y: f32) -> f32 {
         let isl = self.cfg.island.clone();
-        y = self.toggle_card(y, '\u{E77F}', "Paste on click", "Clicking an item also pastes it into the focused field", isl.paste_on_click, Hit::IslandPaste);
-        y = self.toggle_card(y, '\u{E734}', "Clipboard tools", "Pin, delete and search clipboard items", isl.clip_tools, Hit::IslandFeat("tools"));
-        y = self.toggle_card(y, '\u{E91B}', "Clipboard images", "Keep copied images, shown as thumbnails", isl.clip_images, Hit::IslandFeat("images"));
+        y = self.toggle_card(y, "Paste on click", "Clicking an item also pastes it into the focused field", isl.paste_on_click, Hit::IslandPaste);
+        y = self.toggle_card(y, "Clipboard tools", "Pin, delete and search clipboard items", isl.clip_tools, Hit::IslandFeat("tools"));
+        y = self.toggle_card(y, "Clipboard images", "Keep copied images, shown as thumbnails", isl.clip_images, Hit::IslandFeat("images"));
         let sub = if isl.side == "top" { "How many clipboard cards are visible before you scroll" } else { "Visible before you scroll, in two columns" };
-        y = self.slider_card(y, '\u{F0E2}', "Cards shown at once", sub, Slider::IslandCards);
-        y = self.slider_card(y, '\u{E81C}', "History", "How many days of clipboard items are kept", Slider::IslandHistory);
-        y = self.toggle_card(y, '\u{E7E7}', "Copy nudge", "Pops the island out for a moment when you copy something", isl.copy_nudge, Hit::IslandNudge);
+        y = self.slider_card(y, "Cards shown at once", sub, Slider::IslandCards);
+        y = self.slider_card(y, "History", "How many days of clipboard items are kept", Slider::IslandHistory);
+        y = self.toggle_card(y, "Copy nudge", "Pops the island out for a moment when you copy something", isl.copy_nudge, Hit::IslandNudge);
         if isl.copy_nudge {
-            y = self.slider_card(y, '\u{E916}', "Nudge length", "How long it stays out before disappearing", Slider::IslandNudgeMs);
+            y = self.slider_card(y, "Nudge length", "How long it stays out before disappearing", Slider::IslandNudgeMs);
         }
         y
     }
 
     fn island_sound(&mut self, mut y: f32) -> f32 {
         let isl = self.cfg.island.clone();
-        y = self.toggle_card(y, '\u{E767}', "Volume and brightness", "Per-app mixer and brightness in the Sound tab", isl.media_controls, Hit::IslandFeat("media"));
-        y = self.toggle_card(y, '\u{E720}', "Microphone", "Mic volume and mute in the Sound tab, plus shortcuts", isl.mic_controls, Hit::IslandFeat("mic"));
+        y = self.toggle_card(y, "Volume and brightness", "Per-app mixer and brightness in the Sound tab", isl.media_controls, Hit::IslandFeat("media"));
+        y = self.toggle_card(y, "Microphone", "Mic volume and mute in the Sound tab, plus shortcuts", isl.mic_controls, Hit::IslandFeat("mic"));
         if !isl.mic_controls {
             return y;
         }
-        let keys = [('\u{E720}', "Mute or unmute mic", "mic_mute"), ('\u{E710}', "Mic volume up", "mic_up"), ('\u{E738}', "Mic volume down", "mic_down")];
-        for (i, (glyph, title, id)) in keys.into_iter().enumerate() {
+        let keys = [("Mute or unmute mic", "mic_mute"), ("Mic volume up", "mic_up"), ("Mic volume down", "mic_down")];
+        for (i, (title, id)) in keys.into_iter().enumerate() {
             let (status, ok) = if !self.cfg.modules.island {
                 ("Island is off", true)
             } else if self.hotkey_mut(id).is_empty() {
@@ -1819,34 +1891,34 @@ impl Settings {
             } else {
                 ("In use by another app or shortcut", false)
             };
-            y = self.shortcut_card(y, glyph, title, status, ok, id);
+            y = self.shortcut_card(y, title, status, ok, id);
         }
         y
     }
 
     fn island_tabs(&mut self, mut y: f32) -> f32 {
         let isl = self.cfg.island.clone();
-        y = self.toggle_card(y, '\u{E71D}', "Quick launch tab", "Pinned apps and folders; drop a file on the tab to pin", isl.tab_launch, Hit::IslandFeat("launch"));
-        y = self.toggle_card(y, '\u{E9D9}', "System tab", "CPU, memory and battery, updated only while open", isl.tab_system, Hit::IslandFeat("system"));
-        y = self.toggle_card(y, '\u{E70B}', "Sticky notes tab", "Quick notes saved on disk", isl.tab_shelf, Hit::IslandFeat("shelf"));
-        y = self.choice_card(y, '\u{E8A9}', "Tab style", "How the tab bar looks", &[("pills", "Pills"), ("segmented", "Segmented"), ("underline", "Underline")], &isl.tab_style, Hit::IslandTabs);
-        self.toggle_card(y, '\u{E8B9}', "Tab icons", "Show icons instead of words in the tab bar", isl.tab_icons, Hit::IslandTabIcons)
+        y = self.toggle_card(y, "Quick launch tab", "Pinned apps and folders; drop a file on the tab to pin", isl.tab_launch, Hit::IslandFeat("launch"));
+        y = self.toggle_card(y, "System tab", "CPU, memory and battery, updated only while open", isl.tab_system, Hit::IslandFeat("system"));
+        y = self.toggle_card(y, "Sticky notes tab", "Quick notes saved on disk", isl.tab_shelf, Hit::IslandFeat("shelf"));
+        y = self.choice_card(y, "Tab style", "How the tab bar looks", &[("pills", "Pills"), ("segmented", "Segmented"), ("underline", "Underline")], &isl.tab_style, Hit::IslandTabs);
+        self.toggle_card(y, "Tab icons", "Show icons instead of words in the tab bar", isl.tab_icons, Hit::IslandTabIcons)
     }
 
     fn island_look(&mut self, mut y: f32) -> f32 {
         let isl = self.cfg.island.clone();
         let themes = [("smoke", "Smoke"), ("ink", "Ink"), ("frost", "Frost"), ("liquid", "Liquid"), ("aura", "Aura"), ("custom", "Custom")];
-        y = self.choice_card(y, '\u{E790}', "Theme", "Sets Look and Glass in one go", &themes, &isl.theme, Hit::IslandPreset);
+        y = self.choice_card(y, "Theme", "Sets Look and Glass in one go", &themes, &isl.theme, Hit::IslandPreset);
         let tints = [("dark", "Dark"), ("light", "Light"), ("accent", "Accent"), ("clear", "Clear")];
-        y = self.choice_card(y, '\u{E771}', "Tint colour", "Colour washed over the glass", &tints, &isl.tint, Hit::IslandTint);
-        y = self.toggle_card(y, '\u{E8D6}', "Album colours", "Tint the island from the album cover while Spotify plays", isl.cover_colors, Hit::IslandCoverColors);
+        y = self.choice_card(y, "Tint colour", "Colour washed over the glass", &tints, &isl.tint, Hit::IslandTint);
+        y = self.toggle_card(y, "Album colours", "Tint the island from the album cover while Spotify plays", isl.cover_colors, Hit::IslandCoverColors);
         let fonts = crate::config::ISLAND_FONTS.map(|f| (f, f));
-        y = self.choice_card(y, '\u{E8D2}', "Font", "Segoe UI if not installed", &fonts, &isl.font, Hit::IslandFont);
-        y = self.slider_card(y, '\u{E8E9}', "Text size", "Base font size", Slider::IslandFontSize);
-        y = self.slider_card(y, '\u{E71A}', "Corner radius", "Roundness of the open panel", Slider::IslandRadius);
-        y = self.slider_card(y, '\u{E790}', "Accent hue", "Used when Tint colour is Accent", Slider::IslandHue);
+        y = self.choice_card(y, "Font", "Segoe UI if not installed", &fonts, &isl.font, Hit::IslandFont);
+        y = self.slider_card(y, "Text size", "Base font size", Slider::IslandFontSize);
+        y = self.slider_card(y, "Corner radius", "Roundness of the open panel", Slider::IslandRadius);
+        y = self.slider_card(y, "Accent hue", "Used when Tint colour is Accent", Slider::IslandHue);
 
-        self.card(y, CARD_H, Some(('\u{E771}', None)), "Dark colour", "Used when Tint colour is Dark");
+        self.card(y, CARD_H, "Dark colour", "Used when Tint colour is Dark");
         let current = theme::parse_hex(&isl.bg).unwrap_or([0.0; 3]);
         let mut x = RIGHT - 14.0 - 34.0 * (SWATCHES.len() - 1) as f32;
         for &sw in SWATCHES {
@@ -1859,58 +1931,58 @@ impl Settings {
     }
 
     fn island_glass(&mut self, mut y: f32) -> f32 {
-        let rows: [(char, &str, &str, Slider); 4] = [
-            ('\u{E793}', "Tint amount", "0% is clear glass, 100% is a solid colour", Slider::IslandOpacity),
-            ('\u{E727}', "Frost", "Blur of the desktop behind; 0 turns glass off", Slider::IslandBlur),
-            ('\u{E706}', "Vibrance", "How colourful the blurred desktop looks", Slider::IslandSat),
-            ('\u{E7B3}', "Outline", "Thin light rim around the island; 0% hides it", Slider::IslandEdge),
+        let rows: [(&str, &str, Slider); 4] = [
+            ("Tint amount", "0% is clear glass, 100% is a solid colour", Slider::IslandOpacity),
+            ("Frost", "Blur of the desktop behind; 0 turns glass off", Slider::IslandBlur),
+            ("Vibrance", "How colourful the blurred desktop looks", Slider::IslandSat),
+            ("Outline", "Thin light rim around the island; 0% hides it", Slider::IslandEdge),
         ];
-        for (glyph, title, desc, s) in rows {
-            y = self.slider_card(y, glyph, title, desc, s);
+        for (title, desc, s) in rows {
+            y = self.slider_card(y, title, desc, s);
         }
-        y = self.toggle_card(y, '\u{E7F4}', "Grain", "Fine noise over the glass", self.cfg.island.grain, Hit::IslandGrain);
-        self.toggle_card(y, '\u{E706}', "Sheen", "Soft light across the top", self.cfg.island.sheen, Hit::IslandSheen)
+        y = self.toggle_card(y, "Grain", "Fine noise over the glass", self.cfg.island.grain, Hit::IslandGrain);
+        self.toggle_card(y, "Sheen", "Soft light across the top", self.cfg.island.sheen, Hit::IslandSheen)
     }
 
     fn island_motion(&mut self, mut y: f32) -> f32 {
         let animation = self.cfg.island.animation.clone();
-        y = self.choice_card(y, '\u{E7AC}', "Style", "Liquid pulls out of the edge like a drop", &[("liquid", "Liquid"), ("fade", "Fade"), ("zoom", "Zoom"), ("none", "None")], &animation, Hit::IslandAnim);
-        self.slider_card(y, '\u{E916}', "Speed", "Shorter is snappier; 0 turns the animation off", Slider::IslandAnimMs)
+        y = self.choice_card(y, "Style", "Liquid pulls out of the edge like a drop", &[("liquid", "Liquid"), ("fade", "Fade"), ("zoom", "Zoom"), ("none", "None")], &animation, Hit::IslandAnim);
+        self.slider_card(y, "Speed", "Shorter is snappier; 0 turns the animation off", Slider::IslandAnimMs)
     }
 
     fn page_macnotif(&mut self, mut y: f32) -> f32 {
         let mn = self.cfg.macnotif.clone();
         match self.tab() {
             0 => {
-                y = self.toggle_card(y, '\u{EA8F}', "Notifications", "Lumen's own notification stack; send one with lumen --notify", self.cfg.modules.macnotif, Hit::Module("macnotif"));
-                y = self.toggle_card(y, '\u{E7ED}', "Hide Windows notifications", "Turns every Windows toast off (Defender too) while this is on", mn.block_windows, Hit::MnBlockWin);
-                y = self.toggle_card(y, '\u{E708}', "Respect Focus mode", "Hold notifications while Windows Do not disturb is on", mn.respect_focus, Hit::MnFocus);
-                self.toggle_card(y, '\u{E7FC}', "Over fullscreen", "Keep showing while a fullscreen app or game is in front", mn.over_fullscreen, Hit::MnFullscreen)
+                y = self.toggle_card(y, "Notifications", "Lumen's own notification stack; send one with lumen --notify", self.cfg.modules.macnotif, Hit::Module("macnotif"));
+                y = self.toggle_card(y, "Hide Windows notifications", "Turns every Windows toast off (Defender too) while this is on", mn.block_windows, Hit::MnBlockWin);
+                y = self.toggle_card(y, "Respect Focus mode", "Hold notifications while Windows Do not disturb is on", mn.respect_focus, Hit::MnFocus);
+                self.toggle_card(y, "Over fullscreen", "Keep showing while a fullscreen app or game is in front", mn.over_fullscreen, Hit::MnFullscreen)
             }
             1 => {
                 let corners = [("tl", "Top left"), ("tr", "Top right"), ("bl", "Bottom left"), ("br", "Bottom right")];
-                y = self.choice_card(y, '\u{E7C9}', "Corner", "Where the stack grows from", &corners, &mn.corner, Hit::MnCorner);
+                y = self.choice_card(y, "Corner", "Where the stack grows from", &corners, &mn.corner, Hit::MnCorner);
                 let screens = [("cursor", "Under cursor"), ("active", "Active window"), ("primary", "Primary")];
-                y = self.choice_card(y, '\u{E7F4}', "Screen", "Which monitor shows the stack", &screens, &mn.monitor, Hit::MnMonitor);
-                y = self.choice_card(y, '\u{E8FD}', "Style", "Stack fans out on hover; Tile lists them all", &[("stack", "Stack"), ("tile", "Tile")], &mn.mode, Hit::MnMode);
-                y = self.choice_card(y, '\u{E8CB}', "Order", "Which notification sits at the corner", &[("new", "Newest first"), ("old", "Oldest first")], &mn.order, Hit::MnOrder);
-                y = self.slider_card(y, '\u{E8FD}', "Shown at once", "More than this collapses into a +N pill", Slider::MnMax);
-                y = self.slider_card(y, '\u{E916}', "Stay time", "Before a card goes away; 0 keeps it", Slider::MnTimeout);
-                self.slider_card(y, '\u{E7B3}', "Screen margin", "Distance from the screen edge", Slider::MnMargin)
+                y = self.choice_card(y, "Screen", "Which monitor shows the stack", &screens, &mn.monitor, Hit::MnMonitor);
+                y = self.choice_card(y, "Style", "Stack fans out on hover; Tile lists them all", &[("stack", "Stack"), ("tile", "Tile")], &mn.mode, Hit::MnMode);
+                y = self.choice_card(y, "Order", "Which notification sits at the corner", &[("new", "Newest first"), ("old", "Oldest first")], &mn.order, Hit::MnOrder);
+                y = self.slider_card(y, "Shown at once", "More than this collapses into a +N pill", Slider::MnMax);
+                y = self.slider_card(y, "Stay time", "Before a card goes away; 0 keeps it", Slider::MnTimeout);
+                self.slider_card(y, "Screen margin", "Distance from the screen edge", Slider::MnMargin)
             }
             2 => {
-                y = self.slider_card(y, '\u{E740}', "Width", "Width of each card", Slider::MnWidth);
-                y = self.slider_card(y, '\u{E8A0}', "Gap", "Space between tiled or fanned out cards", Slider::MnGap);
-                y = self.slider_card(y, '\u{E71A}', "Corner radius", "Roundness of each card", Slider::MnRadius);
-                y = self.slider_card(y, '\u{E8B9}', "Icon size", "Size of the app icon or chat avatar", Slider::MnIcon);
-                y = self.toggle_card(y, '\u{E7C9}', "Icon background", "Tinted square behind the icon or avatar", mn.icon_bg, Hit::MnIconBg);
-                self.toggle_card(y, '\u{E8D2}', "Letter icon", "Show an app's first letter when it has no icon or picture", mn.letter_icon, Hit::MnLetter)
+                y = self.slider_card(y, "Width", "Width of each card", Slider::MnWidth);
+                y = self.slider_card(y, "Gap", "Space between tiled or fanned out cards", Slider::MnGap);
+                y = self.slider_card(y, "Corner radius", "Roundness of each card", Slider::MnRadius);
+                y = self.slider_card(y, "Icon size", "Size of the app icon or chat avatar", Slider::MnIcon);
+                y = self.toggle_card(y, "Icon background", "Tinted square behind the icon or avatar", mn.icon_bg, Hit::MnIconBg);
+                self.toggle_card(y, "Letter icon", "Show an app's first letter when it has no icon or picture", mn.letter_icon, Hit::MnLetter)
             }
             3 => {
-                y = self.slider_card(y, '\u{E727}', "Blur", "Blur of the screen behind; 0 is a flat tint", Slider::MnBlur);
-                y = self.slider_card(y, '\u{E790}', "Colour boost", "Saturation of the blurred backdrop", Slider::MnSat);
-                y = self.slider_card(y, '\u{E793}', "Tint amount", "How much dark tint covers the glass", Slider::MnTint);
-                self.toggle_card(y, '\u{E895}', "Live backdrop", "Blur follows what is behind the cards; uses a little more CPU", mn.live_blur, Hit::MnLive)
+                y = self.slider_card(y, "Blur", "Blur of the screen behind; 0 is a flat tint", Slider::MnBlur);
+                y = self.slider_card(y, "Colour boost", "Saturation of the blurred backdrop", Slider::MnSat);
+                y = self.slider_card(y, "Tint amount", "How much dark tint covers the glass", Slider::MnTint);
+                self.toggle_card(y, "Live backdrop", "Blur follows what is behind the cards; uses a little more CPU", mn.live_blur, Hit::MnLive)
             }
             _ => {
                 for (title, desc, hit) in [
@@ -1919,7 +1991,7 @@ impl Settings {
                     ("As Telegram", "Real Windows toast, no sound: the Telegram app plays its own", Hit::MnTestApp(1)),
                     ("As another app", "Real Windows toast with the native Windows sound", Hit::MnTestApp(2)),
                 ] {
-                    self.card(y, CARD_H, Some(('\u{E9D5}', None)), title, desc);
+                    self.card(y, CARD_H, title, desc);
                     self.button(RIGHT, y + CARD_H / 2.0, "Send", hit);
                     y += CARD_STEP;
                 }
@@ -1929,7 +2001,7 @@ impl Settings {
     }
 
     /// Card with a click-to-record shortcut field; returns the y below it.
-    fn shortcut_card(&mut self, y: f32, glyph: char, title: &str, status: &str, ok: bool, id: &'static str) -> f32 {
+    fn shortcut_card(&mut self, y: f32, title: &str, status: &str, ok: bool, id: &'static str) -> f32 {
         let recording = self.recording == Some(id);
         let (status, status_color) = if recording {
             (if id == "launcher" { "Press the new shortcut, or Esc to cancel" } else { "Press the new shortcut, Backspace to clear, Esc to cancel" }, white(0.7))
@@ -1938,9 +2010,9 @@ impl Settings {
         } else {
             (status, rgba(0.98, 0.7, 0.35, 1.0))
         };
-        self.card(y, 76.0, Some((glyph, None)), "", "");
-        self.canvas.text(title, Rect::new(CONTENT_X + 56.0, y + 14.0, 300.0, 22.0), Font::Text, 14.0, 400, white(0.95), Align::Left);
-        self.canvas.text(status, Rect::new(CONTENT_X + 56.0, y + 38.0, 420.0, 20.0), Font::Text, 12.0, 400, status_color, Align::Left);
+        self.card(y, 76.0, "", "");
+        self.canvas.text(title, Rect::new(CONTENT_X + 4.0, y + 14.0, 300.0, 22.0), Font::Text, 14.0, 400, white(0.95), Align::Left);
+        self.canvas.text(status, Rect::new(CONTENT_X + 4.0, y + 38.0, 420.0, 20.0), Font::Text, 12.0, 400, status_color, Align::Left);
         let combo = self.hotkey_mut(id).clone();
         let keys: Vec<String> = if recording {
             vec!["…".into()]
@@ -1953,17 +2025,17 @@ impl Settings {
         let total: f32 = widths.iter().sum::<f32>() + 6.0 * (keys.len() as f32 - 1.0) + 24.0;
         let field = Rect::new(RIGHT - total, y + 20.0, total, 36.0);
         let active = recording || self.hover == Some(Hit::Hotkey(id));
-        self.canvas.fill(field, CONTROL_RADIUS, white(if active { 0.08 } else { 0.04 }));
+        self.canvas.fill(field, CONTROL_RADIUS, ink(if active { HI } else { CARD }));
         self.canvas.stroke(field, CONTROL_RADIUS, 1.0, if recording { self.accent() } else { white(0.1) });
         let mut kx = field.x + 12.0;
         for (k, w) in keys.iter().zip(&widths) {
             let cap = Rect::new(kx, y + 26.0, *w, 24.0);
-            self.canvas.fill(cap, 4.0, white(0.1));
+            self.canvas.fill(cap, CONTROL_RADIUS, white(0.1));
             self.canvas.text(k, cap, Font::Text, 12.5, 600, white(0.95), Align::Center);
             kx += w + 6.0;
         }
         self.regions.push((field, Hit::Hotkey(id)));
-        y + 82.0
+        y + 76.0
     }
 
     fn page_launcher(&mut self, y: f32) -> f32 {
@@ -1976,7 +2048,7 @@ impl Settings {
     }
 
     fn launcher_general(&mut self, mut y: f32) -> f32 {
-        y = self.toggle_card(y, '\u{E721}', "Launcher", "Turn the launcher on or off", self.cfg.modules.launcher, Hit::Module("launcher"));
+        y = self.toggle_card(y, "Launcher", "Turn the launcher on or off", self.cfg.modules.launcher, Hit::Module("launcher"));
         let (status, ok) = if !self.cfg.modules.launcher {
             ("Launcher is off", true)
         } else if self.status.hotkey_ok {
@@ -1984,18 +2056,18 @@ impl Settings {
         } else {
             ("In use by another app (PowerToys Run?). Lumen takes it as soon as it's free", false)
         };
-        y = self.shortcut_card(y, '\u{E765}', "Shortcut", status, ok, "launcher");
-        self.toggle_card(y, '\u{E7FC}', "Ignore shortcut in fullscreen", "Don't open over games and presentations", self.cfg.launcher.ignore_in_fullscreen, Hit::Fullscreen)
+        y = self.shortcut_card(y, "Shortcut", status, ok, "launcher");
+        self.toggle_card(y, "Ignore shortcut in fullscreen", "Don't open over games and presentations", self.cfg.launcher.ignore_in_fullscreen, Hit::Fullscreen)
     }
 
     fn launcher_look(&mut self, mut y: f32) -> f32 {
         let right = RIGHT;
-        self.card(y, CARD_H, Some(('\u{E8FD}', None)), "Results shown", "How many rows the launcher shows at once");
+        self.card(y, CARD_H, "Results shown", "How many rows the launcher shows at once");
         let plus = Rect::new(right - 32.0, y + 18.0, 32.0, 32.0);
         let minus = Rect::new(right - 32.0 - 44.0 - 32.0, y + 18.0, 32.0, 32.0);
         for (r, g, hit) in [(minus, '\u{E738}', Hit::MaxMinus), (plus, '\u{E710}', Hit::MaxPlus)] {
             let hov = self.hover.as_ref() == Some(&hit);
-            self.canvas.fill(r, CONTROL_RADIUS, white(if hov { 0.135 } else { 0.09 }));
+            self.canvas.fill(r, CONTROL_RADIUS, if hov { brighten(ink(HI), 1.12) } else { ink(HI) });
             self.canvas.glyph(g, r, 11.0, white(0.9));
             self.regions.push((r, hit));
         }
@@ -2003,19 +2075,19 @@ impl Settings {
         self.canvas.text(&n, Rect::new(minus.x + 32.0, y, 44.0, 68.0), Font::Text, 15.0, 600, white(0.95), Align::Center);
         y += CARD_STEP;
 
-        y = self.slider_card(y, '\u{E740}', "Size", "Scales the whole launcher, text and icons", Slider::LauncherScale);
+        y = self.slider_card(y, "Size", "Scales the whole launcher, text and icons", Slider::LauncherScale);
         let animation = self.cfg.launcher.animation.clone();
         let styles = [("none", "None"), ("fade", "Fade"), ("slide_up", "Slide up"), ("slide_down", "Slide down"), ("zoom", "Zoom")];
-        y = self.choice_card(y, '\u{E7AC}', "Animation", "How it appears and disappears", &styles, &animation, Hit::Animation);
-        self.slider_card(y, '\u{E916}', "Animation speed", "Shorter is snappier; 0 turns the animation off", Slider::AnimSpeed)
+        y = self.choice_card(y, "Animation", "How it appears and disappears", &styles, &animation, Hit::Animation);
+        self.slider_card(y, "Animation speed", "Shorter is snappier; 0 turns the animation off", Slider::AnimSpeed)
     }
 
     fn launcher_web(&mut self, mut y: f32) -> f32 {
-        y = self.toggle_card(y, '\u{E774}', "Search the web", "Last result for anything you type; opens your default browser", self.cfg.launcher.web_fallback, Hit::WebFallback);
+        y = self.toggle_card(y, "Search the web", "Last result for anything you type; opens your default browser", self.cfg.launcher.web_fallback, Hit::WebFallback);
         let current = self.cfg.launcher.search_engine.clone();
         let note = if current == "custom" { "Using the custom address from your settings file" } else { "Which site the search opens" };
         let engines: Vec<(&'static str, &str)> = crate::config::ENGINES.iter().take(4).map(|(id, name, _)| (*id, *name)).collect();
-        self.choice_card(y, '\u{E721}', "Search engine", note, &engines, &current, Hit::Engine)
+        self.choice_card(y, "Search engine", note, &engines, &current, Hit::Engine)
     }
 
     fn launcher_plugins(&mut self, mut y: f32) -> f32 {
@@ -2026,15 +2098,15 @@ impl Settings {
         self.canvas.text("On", Rect::new(right - 51.0, y - 30.0, 50.0, 24.0), Font::Text, 11.5, 400, white(0.6), Align::Center);
         for (id, _, _) in PLUGIN_DEFAULTS {
             let Some(p) = self.cfg.launcher.plugins.get(*id).cloned() else { continue };
-            let (kind, name, desc) = plugin_info(id);
-            self.card(y, 64.0, Some((kind.glyph(), Some(kind))), name, desc);
+            let (_, name, desc) = plugin_info(id);
+            self.card(y, 64.0, name, desc);
             let cy = y + 32.0;
 
             let kr = Rect::new(right - 290.0, cy - 15.0, 60.0, 30.0);
             let editing = self.editing.as_deref() == Some(*id);
             let hit = Hit::Keyword(id.to_string());
             let hov = self.hover.as_ref() == Some(&hit);
-            self.canvas.fill(kr, 8.0, white(if editing { 0.1 } else if hov { 0.07 } else { 0.05 }));
+            self.canvas.fill(kr, CONTROL_RADIUS, white(if editing { 0.1 } else if hov { 0.07 } else { 0.05 }));
             if editing {
                 self.canvas.fill(Rect::new(kr.x + 1.0, kr.y + kr.h - 2.0, kr.w - 2.0, 2.0), 1.0, self.accent());
                 let text = self.editor.text();
@@ -2052,15 +2124,15 @@ impl Settings {
                     self.canvas.fill(Rect::new(cx, kr.y + 7.0, 1.2, kr.h - 14.0), 0.0, white(0.95));
                 }
             } else {
-                self.canvas.stroke(kr, 8.0, 1.0, white(0.08));
+                self.canvas.stroke(kr, CONTROL_RADIUS, 1.0, ink(LINE));
                 let (t, col) = if p.keyword.is_empty() { ("none", white(0.35)) } else { (p.keyword.as_str(), white(0.95)) };
                 self.canvas.text(t, kr, Font::Text, 13.0, 400, col, Align::Center);
             }
             self.regions.push((kr, hit));
 
-            self.toggle(right - 125.0, cy, p.global, Hit::PluginGlobal(id.to_string()), false);
-            self.toggle(right - 5.0, cy, p.enabled, Hit::PluginEnabled(id.to_string()), false);
-            y += 70.0;
+            self.toggle(right - 125.0, cy, p.global, Hit::PluginGlobal(id.to_string()));
+            self.toggle(right - 5.0, cy, p.enabled, Hit::PluginEnabled(id.to_string()));
+            y += 64.0;
         }
         y
     }
@@ -2071,35 +2143,36 @@ impl Settings {
 
     fn taskbar_general(&mut self, mut y: f32) -> f32 {
         let status = self.status.taskbar.clone();
-        y = self.toggle_card(y, '\u{E7C4}', "Clear taskbar", &status, self.cfg.modules.taskbar, Hit::Module("taskbar"));
+        y = self.toggle_card(y, "Window blur", &status, self.cfg.modules.taskbar, Hit::Module("taskbar"));
         if self.status.translucenttb {
-            self.card(y, 68.0, Some(('\u{E7BA}', None)), "TranslucentTB is running", "Both styling the taskbar at once fight each other");
+            self.card(y, 68.0, "TranslucentTB is running", "Both styling the taskbar at once fight each other");
             self.button(RIGHT, y + 34.0, "Quit TranslucentTB", Hit::QuitTtb);
             y += CARD_STEP;
         }
         // Undo: always visible, so the taskbar can be put back no matter what.
-        self.card(y, 68.0, Some(('\u{E7A7}', None)), "Restore normal taskbar", "Turns this off and puts back Windows' own look");
+        self.card(y, 68.0, "Restore Windows' look", "Turns this off and puts back the normal taskbar and menus");
         let x = self.button(RIGHT, y + 34.0, "Restore", Hit::RestoreTaskbar);
         self.button(x - 8.0, y + 34.0, "Restart Explorer", Hit::RestartExplorer);
         y + CARD_STEP
     }
 
     fn taskbar_looks(&mut self, mut y: f32) -> f32 {
-        let modes: Vec<(&'static str, &'static str)> = MODES.to_vec();
-        for &(sit, title, desc) in SITUATIONS {
+        let surfaces = SURFACES.iter().map(|s| (s, SURFACE_MODES));
+        let taskbar = SITUATIONS.iter().map(|s| (s, MODES));
+        for (&(sit, title, desc), modes) in surfaces.chain(taskbar) {
             let look = self.look(sit).clone();
-            let detailed = look.mode == "tinted" || look.mode == "blur";
+            let detailed = matches!(look.mode.as_str(), "tinted" | "blur" | "acrylic");
             let h = if detailed { 196.0 } else { 68.0 };
-            self.card(y, h, Some(('\u{E7C4}', None)), title, desc);
+            self.card(y, h, title, desc);
             let opts: Vec<(&str, Hit)> = modes.iter().map(|(id, name)| (*name, Hit::TbMode(sit, id))).collect();
             let sel = modes.iter().position(|(id, _)| *id == look.mode).unwrap_or(0);
             self.segmented(RIGHT, y + 34.0, &opts, sel);
             if detailed {
                 // Colour swatches, then opacity, hue and brightness sliders.
                 let current = theme::parse_hex(&look.color).unwrap_or([0.0; 3]);
-                let mut x = CONTENT_X + 74.0;
+                let mut x = CONTENT_X + 18.0;
                 let cy = y + 86.0;
-                self.canvas.text("Colour", Rect::new(CONTENT_X + 56.0, cy - 30.0, 200.0, 20.0), Font::Text, 12.0, 400, white(0.6), Align::Left);
+                self.canvas.text("Colour", Rect::new(CONTENT_X + 4.0, cy - 30.0, 200.0, 20.0), Font::Text, 12.0, 400, white(0.6), Align::Left);
                 for &sw in SWATCHES {
                     let c = theme::rgb(sw);
                     let selected = theme::to_hex(current) == theme::to_hex(c);
@@ -2113,20 +2186,20 @@ impl Settings {
                 let lights: Vec<Color> = (0..=4).map(|i| { let c = theme::hsv(h, 0.65, i as f32 * 0.25); rgba(c[0], c[1], c[2], 1.0) }).collect();
                 self.slider_row(y + 158.0, "Brightness", Slider::TbLight(sit), Some(&lights));
             }
-            y += h + 6.0;
+            y += h;
         }
         y
     }
 
     fn page_about(&mut self, mut y: f32) -> f32 {
-        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-        let r = self.card(y, 68.0, Some(('\u{E946}', None)), "Lumen", &version);
-        self.button(r.x + r.w - 16.0, r.y + r.h / 2.0, "Check for updates", Hit::CheckUpdate);
+        let version = format!("Version {} \u{B7} {:.1} MB in use", env!("CARGO_PKG_VERSION"), self.status.memory_mb);
+        let r = self.card(y, 68.0, "Lumen", &version);
+        self.button(RIGHT, r.y + r.h / 2.0, "Check for updates", Hit::CheckUpdate);
         y += CARD_STEP;
         let apps = format!("{} apps indexed for the launcher", self.status.apps);
-        self.card(y, 68.0, Some(('\u{E71D}', None)), "App index", &apps);
+        self.card(y, 68.0, "App index", &apps);
         y += CARD_STEP;
-        self.card(y, 68.0, Some(('\u{E8D7}', None)), "License", "Apache License 2.0");
+        self.card(y, 68.0, "License", "Apache License 2.0");
         y + 68.0
     }
 }
@@ -2173,25 +2246,31 @@ unsafe fn create_window() -> Result<HWND> {
         lpfnWndProc: Some(wndproc),
         hInstance: instance.into(),
         hCursor: LoadCursorW(None, IDC_ARROW)?,
-        hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0020_2020)),
+        hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(windows::Win32::Foundation::COLORREF(colorref(BG))),
         lpszClassName: w!("LumenSettings"),
         ..Default::default()
     };
     RegisterClassExW(&class);
-    CreateWindowExW(
+    let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("LumenSettings"),
-        &HSTRING::from("Lumen settings"),
+        &HSTRING::from("Lumen Settings"),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        960,
-        680,
+        W as i32,
+        H as i32,
         None,
         None,
         instance,
         None,
-    )
+    )?;
+    // The title bar takes the rail's colour. Windows 10 has no such attribute and keeps its own.
+    let caption = colorref(NAV);
+    if let Err(e) = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, 4) {
+        crate::warn!("settings: caption colour not applied: {e}");
+    }
+    Ok(hwnd)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2377,6 +2456,9 @@ mod tab_tests {
         let mut all = String::new();
         for (page, _, _) in PAGES {
             for tab in 0..page.tabs().len().max(1) {
+                // Some cards only appear for a setting that is not the default.
+                s.cfg.dock.autohide = "off".into();
+                s.cfg.dock.minimize_effect = "scale".into();
                 s.show(*page, tab);
                 all += &hits(&mut s);
             }
@@ -2396,7 +2478,11 @@ mod tab_tests {
             MnTest MnTestApp(0) MnTestApp(1) MnTestApp(2) MnFullscreen MnFocus MnBlockWin MnCorner( MnMonitor( MnMode( MnOrder( \
             Slider(MnMax Slider(MnTimeout Slider(MnWidth Slider(MnGap Slider(MnMargin Slider(MnRadius Slider(MnIcon MnIconBg MnLetter \
             Slider(MnBlur Slider(MnSat Slider(MnTint MnLive \
-            QuitTtb RestoreTaskbar RestartExplorer TbMode( TbColor( Slider(TbOpacity( Slider(TbHue( Slider(TbLight(";
+            QuitTtb RestoreTaskbar RestartExplorer TbMode( TbColor( Slider(TbOpacity( Slider(TbHue( Slider(TbLight( \
+            Module(\"dock\") Module(\"topbar\") TopBarChoice(\"autohide\" TopBarChoice(\"style\" TopBarSwitch(\"menus\") TopBarSwitch(\"search\") TopBarSwitch(\"percent\") TopBarSwitch(\"blur\") Slider(Top(Opacity) Slider(Top(Hue) Slider(Top(Light) DockChoice(\"style\" DockChoice(\"position\" DockChoice(\"autohide\" DockChoice(\"effect\" \
+            DockSwitch(\"magnify\") DockSwitch(\"reserve\") DockSwitch(\"taskbar\") DockSwitch(\"start\") DockSwitch(\"search\") DockSwitch(\"tray\") DockSwitch(\"bin\") DockSwitch(\"clock\") \
+            DockSwitch(\"running\") DockSwitch(\"recents\") DockSwitch(\"dots\") DockSwitch(\"labels\") DockSwitch(\"into_icon\") DockSwitch(\"click_minimizes\") DockSwitch(\"bounce\") DockSwitch(\"genie\") DockSwitch(\"blur\") \
+            Slider(Dock(Size) Slider(Dock(Magnification) Slider(Dock(Spread) Slider(Dock(Speed) Slider(Dock(EffectMs) Slider(Dock(Opacity) Slider(Dock(Radius) Slider(Dock(EdgeGap) Slider(Dock(Hue) Slider(Dock(Light)";
         let missing: Vec<&str> = expected.split_whitespace().filter(|e| !all.lines().any(|h| h.starts_with(e))).collect();
         assert!(missing.is_empty(), "not reachable: {missing:?}");
     }
@@ -2423,6 +2509,12 @@ mod tab_tests {
                 assert!(!matches!(h, Hit::Tab(_)) || r.x + r.w <= W - 16.0, "{page:?} {h:?}");
             }
         }
+    }
+
+    #[test]
+    fn colorref_swaps_red_and_blue() {
+        assert_eq!(colorref(0x0e0e10), 0x0010_0e0e);
+        assert_eq!(colorref(0x123456), 0x0056_3412);
     }
 
     #[test]

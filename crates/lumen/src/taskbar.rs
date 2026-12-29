@@ -1,4 +1,4 @@
-//! Clear taskbar module (replaces TranslucentTB).
+//! Window blur module: the taskbar (replaces TranslucentTB), Start menu and notification center.
 //!
 //! Lumen loads its helper DLL (`lumen_tap.dll`) into Explorer through the XAML
 //! diagnostics API, then tells it which colour the taskbar background should be. The look
@@ -30,6 +30,8 @@ pub const WM_TASKBAR_EVENT: u32 = WM_APP + 30;
 pub const TAP_RETRY_TIMER: usize = 6;
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
+mod surfaces;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Situation {
     Desktop,
@@ -51,6 +53,7 @@ pub struct Taskbar {
     waiting: u32,
     pub status: String,
     pub failed: bool,
+    surfaces: surfaces::Surfaces,
 }
 
 impl Taskbar {
@@ -68,6 +71,7 @@ impl Taskbar {
             waiting: 0,
             status: "Starting".into(),
             failed: false,
+            surfaces: surfaces::Surfaces::default(),
         };
         unsafe {
             for (min, max) in [
@@ -126,7 +130,7 @@ impl Taskbar {
         let quick = self.injected_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
         self.quick_restarts = if quick { self.quick_restarts + 1 } else { 0 };
         if self.quick_restarts >= 2 {
-            crate::error!("Explorer restarted twice right after loading the taskbar helper; turning the clear taskbar off");
+            crate::error!("Explorer restarted twice right after loading the taskbar helper; turning window blur off");
             self.failed = true;
             self.status = "Turned off: Explorer restarted twice after loading it. Check for a Windows update".into();
             return false;
@@ -163,10 +167,11 @@ impl Taskbar {
         if self.failed {
             return;
         }
+        self.surfaces.refresh(&self.cfg);
         let s = self.current_situation();
         self.situation = Some(s);
         let look = self.look(s).clone();
-        let key = (look.mode.clone(), argb(&look));
+        let key = (look.mode.clone(), if look.mode == "acrylic" { abgr(&look) } else { argb(&look) });
         if self.applied.as_ref() == Some(&key) {
             return;
         }
@@ -188,13 +193,15 @@ impl Taskbar {
         unsafe {
             let _ = match look.mode.as_str() {
                 "normal" => PostMessageW(tap, WM_TAP_RESTORE, WPARAM(0), LPARAM(0)),
-                "blur" => PostMessageW(tap, WM_TAP_APPLY, WPARAM(0), LPARAM(0)),
+                "blur" | "acrylic" => PostMessageW(tap, WM_TAP_APPLY, WPARAM(0), LPARAM(0)),
                 _ => PostMessageW(tap, WM_TAP_APPLY, WPARAM(argb(&look) as usize), LPARAM(0)),
             };
         }
         // Blur needs the window's own composition; the other modes leave it as Windows set it.
-        if look.mode == "blur" {
-            set_accent(3, abgr(&look));
+        if let Some(state) = accent_state(&look.mode) {
+            // Acrylic with no tint at all draws nothing, so it keeps a trace of one.
+            let tint = abgr(&look);
+            set_accent(state, if tint >> 24 == 0 { tint | 0x0100_0000 } else { tint });
             self.blur_on = true;
         } else if self.blur_on {
             set_accent(0, 0);
@@ -215,6 +222,7 @@ impl Drop for Taskbar {
                 let _ = PostMessageW(tap, WM_TAP_RESTORE, WPARAM(0), LPARAM(0));
             }
         }
+        surfaces::restore();
         if self.blur_on {
             set_accent(0, 0);
         }
@@ -233,12 +241,21 @@ fn describe(s: Situation, look: &TaskbarLook) -> String {
 
 fn argb(look: &TaskbarLook) -> u32 {
     match look.mode.as_str() {
-        "clear" | "blur" => 0,
+        "clear" | "blur" | "acrylic" => 0,
         _ => {
             let c = crate::theme::parse_hex(&look.color).unwrap_or([0.0; 3]);
             let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
             (b(look.opacity) << 24) | (b(c[0]) << 16) | (b(c[1]) << 8) | b(c[2])
         }
+    }
+}
+
+/// The window composition a mode needs behind the see-through fill.
+fn accent_state(mode: &str) -> Option<u32> {
+    match mode {
+        "blur" => Some(3),
+        "acrylic" => Some(4),
+        _ => None,
     }
 }
 
@@ -344,6 +361,7 @@ pub fn restore_windows_look() {
             let _ = PostMessageW(tap, WM_TAP_RESTORE, WPARAM(0), LPARAM(0));
         }
     }
+    surfaces::restore();
     set_accent(0, 0);
 }
 
@@ -437,8 +455,23 @@ fn inject(_pid: u32, _data: &str) -> Result<(), String> {
     }
 }
 
-/// SetWindowCompositionAttribute (undocumented, stable since Windows 10) on every taskbar.
+/// The accent on every taskbar.
 fn set_accent(state: u32, gradient: u32) {
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut after = HWND::default();
+        while let Ok(h) = unsafe { FindWindowExW(None, after, class, None) } {
+            if h.is_invalid() {
+                break;
+            }
+            accent(h, state, gradient);
+            after = h;
+        }
+    }
+}
+
+/// SetWindowCompositionAttribute (undocumented, stable since Windows 10): what is drawn behind
+/// a window, such as 3 for a blur and 0 for nothing.
+pub(crate) fn accent(h: HWND, state: u32, gradient: u32) {
     #[repr(C)]
     struct Accent {
         state: u32,
@@ -458,16 +491,7 @@ fn set_accent(state: u32, gradient: u32) {
         let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return };
         let swca: SwcaFn = std::mem::transmute(f);
         let mut accent = Accent { state, flags: 2, gradient, animation: 0 };
-        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
-            let mut after = HWND::default();
-            while let Ok(h) = FindWindowExW(None, after, class, None) {
-                if h.is_invalid() {
-                    break;
-                }
-                let mut data = Data { attrib: 19, data: &mut accent, size: std::mem::size_of::<Accent>() };
-                let _ = swca(h, &mut data);
-                after = h;
-            }
-        }
+        let mut data = Data { attrib: 19, data: &mut accent, size: std::mem::size_of::<Accent>() };
+        let _ = swca(h, &mut data);
     }
 }

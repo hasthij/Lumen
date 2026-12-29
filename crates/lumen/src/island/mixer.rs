@@ -28,7 +28,7 @@ unsafe fn device() -> Option<IMMDevice> {
     en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()
 }
 
-unsafe fn endpoint() -> Option<IAudioEndpointVolume> {
+pub(crate) unsafe fn endpoint() -> Option<IAudioEndpointVolume> {
     device()?.Activate(CLSCTX_ALL, None).ok()
 }
 

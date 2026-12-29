@@ -70,5 +70,8 @@ pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture();
         write("PANIC", &format!("{info}\r\n{bt}"));
+        // A panic in a window procedure ends the process with nothing dropped. A Dock that
+        // lives through it hides the taskbar again by itself.
+        crate::dock::restore_taskbar();
     }));
 }

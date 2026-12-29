@@ -3,8 +3,9 @@
 //! The module is created and dropped by the app, so it costs nothing while turned off.
 
 mod clip;
+pub(crate) use clip::drag_copy;
 pub(crate) mod media;
-mod mixer;
+pub(crate) mod mixer;
 mod sysperf;
 
 use std::sync::atomic::Ordering;
@@ -194,8 +195,32 @@ const TOP_MAX_W: f32 = 640.0; // long titles grow the bar up to here, then ellip
 const SIDE_BOX: (f32, f32) = (360.0, 600.0);
 const F: f32 = 14.0; // fillet margin along the docked edge
 const PEEK: f32 = 0.28;
-const PEEK_EXT: f32 = 42.0;
-const PEEK_HH: f32 = 21.0;
+/// The closed island is a notch on its edge: depth and half-length on the side docks. The top notch is as deep as the top bar.
+const SIDE_NOTCH: (f32, f32) = (24.0, 48.0);
+const TOP_NOTCH_HH: f32 = 92.0;
+/// The little equaliser of the closed notch, in design units.
+const EQ_BARS: usize = 4;
+const EQ_BAR: f32 = 3.0;
+const EQ_GAP: f32 = 2.5;
+const EQ_WIDTH: f32 = EQ_BARS as f32 * EQ_BAR + (EQ_BARS - 1) as f32 * EQ_GAP;
+const EQ_REST: f32 = 3.0;
+const EQ_PEAK: f32 = 15.0;
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Height of one equaliser bar `t` seconds in: it moves while music plays and rests when paused.
+/// The sound itself is not read, which would cost an audio capture stream for a decoration.
+fn eq_height(bar: usize, t: f32, playing: bool) -> f32 {
+    if !playing {
+        return EQ_REST;
+    }
+    // Speeds and offsets that do not line up, so the bars never march in step.
+    const RATE: [f32; EQ_BARS] = [7.3, 9.1, 6.2, 8.4];
+    let wave = ((t * RATE[bar % EQ_BARS] + bar as f32 * 1.7).sin() + (t * 3.1 + bar as f32).sin()) / 4.0 + 0.5;
+    EQ_REST + (EQ_PEAK - EQ_REST) * wave
+}
+
+/// Shoulder fillet of the closed notch; it opens up to `F` with the panel.
+const NOTCH_F: f32 = 8.0;
 // Tiles for other media sessions: side by side on the top edge, stacked on the sides.
 const MAX_TILES: usize = 3;
 const TILE_W: f32 = 200.0; // top dock
@@ -451,8 +476,6 @@ struct Fonts {
     /// Right-aligned bold share on the System cards.
     val: IDWriteTextFormat,
     hdr: IDWriteTextFormat,
-    /// Centred, for the mic level on the closed orb.
-    hdr_c: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     icon_big: IDWriteTextFormat,
     /// Device dropdowns: 12 px label and small glyphs.
@@ -492,7 +515,6 @@ impl Fonts {
             center: mk(dw, ui, 12.0 * k, 400, c)?,
             val: mk(dw, ui, 13.0 * k, 600, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             hdr: mk(dw, ui, 12.0 * k, 600, l)?,
-            hdr_c: mk(dw, ui, 12.0, 600, c)?,
             icon: mk(dw, ic, 15.0, 400, c)?,
             icon_big: mk(dw, ic, 22.0, 400, c)?,
             label: mk(dw, ui, 12.0 * k, 400, l)?,
@@ -506,8 +528,27 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
+}
+
+fn ellipse(x: f32, y: f32, radius: f32) -> D2D1_ELLIPSE {
+    D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: radius, radiusY: radius }
+}
+
 fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// (depth, half-length) of the closed notch in design units. `scale` is the user's island size,
+/// divided out so the top notch stays exactly as deep as the top bar.
+fn notch(side: Side, scale: f32) -> (f32, f32) {
+    let (ext, hh) = match side {
+        Side::Top => (crate::topbar::HEIGHT, TOP_NOTCH_HH),
+        Side::Left | Side::Right => SIDE_NOTCH,
+    };
+    let scale = scale.max(0.1);
+    (ext / scale, hh / scale)
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
@@ -1417,6 +1458,8 @@ pub struct Island {
     /// Palette as 5 rgb triples: glass base, three glows, accent.
     cov_tgt: Option<[f32; 15]>,
     cov_cur: Option<[f32; 15]>,
+    /// The top bar's colour, while that module is on.
+    bar: Option<[f32; 4]>,
     /// The cover shrunk to 48x48 and blurred (BGRA), and its bitmap on the current render target.
     cov_px: Option<Vec<u8>>,
     cov_bmp: Option<ID2D1Bitmap>,
@@ -1570,6 +1613,7 @@ impl Island {
                 cov_px: None,
                 cov_bmp: None,
                 cov_cur: None,
+                bar: None,
                 row_t: 0.0,
                 press_t: 0.0,
                 tab_a: 1.0,
@@ -1841,6 +1885,16 @@ impl Island {
             }];
         }
         self.step_cover(f32::INFINITY);
+    }
+
+    /// Matches a dark top bar. The island's text is light, so a light bar is not followed.
+    pub fn set_bar(&mut self, look: Option<crate::look::Look>) {
+        let colour = look.map(|l| l.background(false)).filter(|c| !crate::look::is_light([c[0], c[1], c[2]], c[3]));
+        if self.bar != colour {
+            self.bar = colour;
+            self.bg = None;
+            self.touch();
+        }
     }
 
     pub fn set_config(&mut self, cfg: &IslandConfig) {
@@ -2450,14 +2504,15 @@ impl Island {
         if v <= 0.0 {
             return (0.0, 0.0, 0.0);
         }
+        let (pe, ph) = notch(self.side, self.cfg.scale);
         if v < PEEK {
             let q = v / PEEK;
-            return (PEEK_EXT * q, PEEK_HH * q, 0.0);
+            return (pe * q, ph * q, 0.0);
         }
         let p = (v - PEEK) / (1.0 - PEEK);
         let k = p.clamp(0.0, 1.0);
         let lerp = |a: f32, b: f32| a + (b - a) * p;
-        (lerp(PEEK_EXT, emax).clamp(0.0, emax), lerp(PEEK_HH, hmax).clamp(0.0, hmax), k)
+        (lerp(pe, emax).clamp(0.0, emax), lerp(ph, hmax).clamp(0.0, hmax), k)
     }
 
     fn bounds(&self, ext: f32, hh: f32) -> (f32, f32, f32, f32) {
@@ -2894,7 +2949,8 @@ impl Island {
                 }
             }
             Mode::Peek => {
-                let on = inside(self.screen_rect(PEEK_EXT, PEEK_HH, 8));
+                let (pe, ph) = notch(self.side, self.cfg.scale);
+                let on = inside(self.screen_rect(pe, ph, 8));
                 // Dragging a window (title bar) to the edge must not open it; file drags still can.
                 let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
                 let moving_win = GetGUIThreadInfo(0, &mut gti).is_ok() && gti.flags.0 & GUI_INMOVESIZE.0 != 0;
@@ -3020,7 +3076,7 @@ impl Island {
     }
 
     unsafe fn geometry(&self, ext: f32, hh: f32, k: f32) -> Result<ID2D1PathGeometry> {
-        let f = F.min(ext * 0.5);
+        let f = (NOTCH_F + (F - NOTCH_F) * k).min(ext * 0.5);
         let r = (12.0 + (self.cfg.radius - 12.0) * k).min(hh).min((ext - f).max(0.0));
         let p = |u: f32, t: f32| {
             let (x, y) = self.m(u, t);
@@ -3048,6 +3104,9 @@ impl Island {
         if let Some(p) = self.cov_cur {
             return (p[0], p[1], p[2], a.max(0.6));
         }
+        if let (Some([r, g, b, ba]), Side::Top) = (self.bar, self.side) {
+            return (r, g, b, a.max(ba));
+        }
         match self.cfg.tint.as_str() {
             "light" => (250.0 / 255.0, 251.0 / 255.0, 253.0 / 255.0, a),
             "accent" => {
@@ -3059,46 +3118,74 @@ impl Island {
         }
     }
 
-    /// The closed notch: a dark orb carrying the Beam L mark, scaled by q, at opacity a.
-    /// A muted mic, or a mic shortcut just used, takes the place of the mark.
-    unsafe fn orb(&self, rt: &ID2D1DCRenderTarget, br: &ID2D1SolidColorBrush, q: f32, a: f32) -> Result<()> {
-        if q <= 0.02 || a <= 0.0 {
+    /// The closed island: a solid notch grown out of the screen edge, fading to the panel as it opens.
+    /// It shows what is playing, and the microphone when it is muted or was just changed.
+    unsafe fn draw_notch(&mut self, rt: &ID2D1DCRenderTarget, br: &ID2D1SolidColorBrush, ext: f32, hh: f32, k: f32, a: f32) -> Result<()> {
+        if a <= 0.0 {
             return Ok(());
         }
-        let (cx, cy) = self.m(21.0 * q, 0.0);
-        let r = 15.0 * q;
-        let el = |rad: f32| D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad, radiusY: rad };
-        br.SetColor(&color(0.0, 0.0, 0.0, 0.06 * a));
-        rt.FillEllipse(&el(r + 4.0 * q), br);
-        br.SetColor(&color(0.0, 0.0, 0.0, 0.12 * a));
-        rt.FillEllipse(&el(r + 2.0 * q), br);
-        br.SetColor(&color(11.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0, 0.85 * a));
-        rt.FillEllipse(&el(r), br);
-        br.SetColor(&color(1.0, 1.0, 1.0, 0.15 * a));
-        rt.DrawEllipse(&el(r - 0.5 / self.s), br, 1.0 / self.s, None);
-        if let (Some((v, mute)), Some(fo)) = (self.mic, self.fonts.as_ref()) {
-            if mute || self.mic_note.is_some() {
-                let pct = format!("{:.0}", v * 100.0);
-                let (s, f) = match self.mic_note {
-                    Some((true, _)) => (pct.as_str(), &fo.hdr_c),
-                    _ => (if mute { MIC_OFF } else { MIC_ON }, &fo.icon),
-                };
-                br.SetColor(&if mute { color(1.0, 0.42, 0.42, a) } else { color(1.0, 1.0, 1.0, a) });
-                let w: Vec<u16> = s.encode_utf16().collect();
-                rt.SetTransform(&Matrix3x2 { M11: q, M12: 0.0, M21: 0.0, M22: q, M31: cx * (1.0 - q), M32: cy * (1.0 - q) });
-                rt.DrawText(&w, f, &rect(cx - 15.0, cy - 10.0, 30.0, 20.0), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-                rt.SetTransform(&Matrix3x2::identity());
-                return Ok(());
+        br.SetColor(&color(0.0, 0.0, 0.0, a));
+        rt.FillGeometry(&self.geometry(ext, hh, k)?, br, None::<&ID2D1Brush>);
+        let (depth, half) = notch(self.side, self.cfg.scale);
+        if ext / depth <= 0.5 {
+            return Ok(());
+        }
+        let top = self.side == Side::Top;
+        let (cx, cy) = self.m(ext / 2.0, 0.0);
+        let playing = self.worker.as_ref().and_then(|w| w.state.lock().unwrap_or_else(|e| e.into_inner()).first().cloned());
+
+        let mic = self.mic.filter(|&(_, mute)| mute || self.mic_note.is_some());
+        if let Some((level, mute)) = mic {
+            let tone = if mute { (1.0, 0.42, 0.42) } else { (1.0, 1.0, 1.0) };
+            let Some(fo) = self.fonts.as_ref() else { return Ok(()) };
+            let glyph: Vec<u16> = if mute { MIC_OFF } else { MIC_ON }.encode_utf16().collect();
+            // On a top notch the glyph sits left of its level; a side notch only has room for one.
+            let level_w = if top && self.mic_note.is_some() { half * 0.7 } else { 0.0 };
+            let gx = cx - if level_w > 0.0 { level_w / 2.0 + 10.0 } else { 0.0 };
+            br.SetColor(&color(tone.0, tone.1, tone.2, a));
+            rt.DrawText(&glyph, &fo.icon, &rect(gx - 15.0, cy - 10.0, 30.0, 20.0), br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            if level_w > 0.0 {
+                let track = rect(gx + 14.0, cy - 2.5, level_w, 5.0);
+                br.SetColor(&color(1.0, 1.0, 1.0, 0.18 * a));
+                rt.FillRoundedRectangle(&rounded(track, 2.5), br);
+                br.SetColor(&color(tone.0, tone.1, tone.2, a));
+                rt.FillRoundedRectangle(&rounded(rect(gx + 14.0, cy - 2.5, (level_w * level).max(5.0), 5.0), 2.5), br);
+            }
+            return Ok(());
+        }
+
+        let Some(media) = playing else {
+            // A camera lens, so an idle notch is not a flat black shape.
+            br.SetColor(&color(0.09, 0.11, 0.16, a));
+            rt.FillEllipse(&ellipse(cx, cy, 4.5), br);
+            br.SetColor(&color(0.36, 0.55, 0.85, 0.8 * a));
+            rt.FillEllipse(&ellipse(cx - 1.2, cy - 1.2, 1.4), br);
+            return Ok(());
+        };
+
+        let side_px = (depth * 0.66).min(half);
+        let art_x = if top { cx - half + 14.0 } else { cx - side_px / 2.0 };
+        let art_y = if top { cy - side_px / 2.0 } else { cy - half * 0.55 };
+        let art_at = rect(art_x, art_y, side_px, side_px);
+        match self.art_for(rt, &media.id, media.art_gen, media.art.clone()) {
+            Some(art) => rt.DrawBitmap(&art, Some(&art_at), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+            None => {
+                br.SetColor(&color(1.0, 1.0, 1.0, 0.16 * a));
+                rt.FillRoundedRectangle(&rounded(art_at, 4.0), br);
             }
         }
-        // Beam L in a 64-unit box drawn 18 units wide.
-        let k = 18.0 * q / 64.0;
-        let (x0, y0) = (cx - 32.0 * k, cy - 32.0 * k);
-        let rr = |x: f32, y: f32, w: f32, h: f32| D2D1_ROUNDED_RECT { rect: rect(x0 + x * k, y0 + y * k, w * k, h * k), radiusX: 4.75 * k, radiusY: 4.75 * k };
-        br.SetColor(&color(1.0, 1.0, 1.0, a));
-        rt.FillRoundedRectangle(&rr(15.0, 10.0, 9.5, 44.0), br);
-        rt.FillRoundedRectangle(&rr(15.0, 44.5, 34.0, 9.5), br);
-        rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x0 + 44.0 * k, y: y0 + 21.0 * k }, radiusX: 5.25 * k, radiusY: 5.25 * k }, br);
+
+        let (r, g, b) = self.cov_cur.map_or((1.0, 1.0, 1.0), |p| (p[12], p[13], p[14]));
+        br.SetColor(&color(r, g, b, a));
+        let bars_x = if top { cx + half - 14.0 - EQ_WIDTH } else { cx - EQ_WIDTH / 2.0 };
+        let base = if top { cy } else { cy + half * 0.45 };
+        let now = EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32();
+        for bar in 0..EQ_BARS {
+            let h = eq_height(bar, now, media.playing).min(depth * 0.7);
+            let x = bars_x + bar as f32 * (EQ_BAR + EQ_GAP);
+            rt.FillRoundedRectangle(&rounded(rect(x, base - h / 2.0, EQ_BAR, h), EQ_BAR / 2.0), br);
+        }
+        self.animating |= media.playing;
         Ok(())
     }
 
@@ -3389,10 +3476,10 @@ impl Island {
             return Ok(());
         }
         let br = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 1.0), None)?;
-        // Peek is the logo orb; the glass panel fades in over it as the island opens.
+        // Peek is the notch; the glass panel fades in over it as the island opens.
         let panel = (k / 0.25).clamp(0.0, 1.0);
         if panel < 1.0 {
-            self.orb(rt, &br, (ext / PEEK_EXT).min(1.0), 1.0 - panel)?;
+            self.draw_notch(rt, &br, ext, hh, k, 1.0 - panel)?;
         }
         if panel <= 0.0 {
             return Ok(());
@@ -5892,5 +5979,34 @@ mod profile_tests {
     fn chip_width_is_clamped() {
         assert_eq!(prof_chip_w("", false), 56.0_f32.max(5.0 * 7.5 + 24.0));
         assert_eq!(prof_chip_w(&"x".repeat(40), false), 150.0);
+    }
+}
+
+#[cfg(test)]
+mod notch_tests {
+    #[test]
+    fn the_equaliser_moves_while_playing_and_rests_when_paused() {
+        let heights: Vec<f32> = (0..200).map(|i| super::eq_height(i % super::EQ_BARS, i as f32 * 0.05, true)).collect();
+        assert!(heights.iter().all(|h| (super::EQ_REST..=super::EQ_PEAK).contains(h)));
+        assert!(heights.iter().any(|h| *h > 10.0) && heights.iter().any(|h| *h < 8.0));
+        assert_eq!(super::eq_height(2, 1.234, false), super::EQ_REST);
+    }
+
+    use super::*;
+
+    #[test]
+    fn the_top_notch_is_as_deep_as_the_top_bar_at_any_island_size() {
+        for scale in [0.7, 1.0, 2.0] {
+            let (ext, hh) = notch(Side::Top, scale);
+            assert!((ext * scale - crate::topbar::HEIGHT).abs() < 1e-3);
+            assert!((hh * scale - TOP_NOTCH_HH).abs() < 1e-3);
+            assert!(hh > ext, "wider than deep");
+        }
+    }
+
+    #[test]
+    fn the_side_notches_are_slimmer_than_the_bar() {
+        assert_eq!(notch(Side::Left, 1.0), notch(Side::Right, 1.0));
+        assert!(notch(Side::Left, 1.0).0 < crate::topbar::HEIGHT);
     }
 }

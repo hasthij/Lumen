@@ -61,23 +61,6 @@ impl Kind {
         }
     }
 
-    /// Tile colour (RGB 0-1), one hue per kind so they are easy to tell apart.
-    pub fn tint(self) -> [f32; 3] {
-        let hex = match self {
-            Kind::App => 0x378ADD,
-            Kind::Folder | Kind::File => 0xEF9F27,
-            Kind::Calculator | Kind::Units | Kind::Values => 0x1D9E75,
-            Kind::Time => 0x5DCAA5,
-            Kind::Window => 0x85B7EB,
-            Kind::Shell => 0x888780,
-            Kind::System => 0xE24B4A,
-            Kind::Settings => 0xB4B2A9,
-            Kind::Service => 0x7F77DD,
-            Kind::Registry => 0xD4537E,
-            Kind::Web => 0x3FA9D8,
-        };
-        [((hex >> 16) & 0xFF) as f32 / 255.0, ((hex >> 8) & 0xFF) as f32 / 255.0, (hex & 0xFF) as f32 / 255.0]
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,7 +89,7 @@ pub enum Action {
     RegistryOpen(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemCommand {
     Lock,
     Sleep,
