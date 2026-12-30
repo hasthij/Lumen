@@ -26,8 +26,8 @@ const REFLOW_SECS: f32 = 0.2;
 /// How much a launched icon grows while it fades.
 const LAUNCH_GROWTH: f32 = 1.2;
 /// The rest of the grid loses this much while a folder is open.
-const BEHIND_FOLDER: f32 = 0.3;
-const FOLDER_DIM: Color = Color { A: 90, R: 0, G: 0, B: 0 };
+const BEHIND_FOLDER: f32 = 0.15;
+const FOLDER_DIM: Color = Color { A: 140, R: 0, G: 0, B: 0 };
 /// How much larger than at rest the grid is when it starts to appear.
 const OPEN_ZOOM: f32 = 0.15;
 /// A held icon is drawn this much larger.
@@ -366,7 +366,9 @@ impl View {
             self.put(&dim, Rect::new(0.0, 0.0, geo.w, geo.h), &brush)?;
             let panel = geo.panel(count);
             self.folder_at = board.folder.map(|at| (geo.icon_in(geo.cell(at.slot)), panel));
-            self.fill(renderer, &folder, panel, 24.0 * geo.scale, 0.16)?;
+            let (w, h, radius) = (panel.w, panel.h, 24.0 * geo.scale);
+            let brush = self.picture(renderer, format!("p:{w}x{h}:{radius}"), w, h, &|p| p.folder_panel(w, h, radius))?;
+            self.put(&folder, panel, &brush)?;
             let title = geo.title(count);
             let text = match &board.renaming {
                 Some(typed) => format!("{typed}|"),

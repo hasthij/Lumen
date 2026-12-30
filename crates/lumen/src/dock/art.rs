@@ -12,6 +12,8 @@ use super::render::Style;
 use crate::launcher::icons::Pixels;
 
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+const FOLDER_PANEL: [f32; 3] = [0.09, 0.09, 0.10];
+const FOLDER_PANEL_ALPHA: f32 = 0.92;
 const TILE_TOP: [f32; 3] = [0.30, 0.31, 0.34];
 const TILE_BOTTOM: [f32; 3] = [0.17, 0.175, 0.195];
 
@@ -279,6 +281,12 @@ impl<'a> Pen<'a> {
     }
 
     // ---- Launchpad -----------------------------------------------------------------------
+
+    /// The dark box behind an open folder's apps.
+    pub fn folder_panel(&self, w: f32, h: f32, radius: f32) -> Result<()> {
+        unsafe { self.dc.FillRoundedRectangle(&rounded(0.0, 0.0, w, h, radius), &self.solid(FOLDER_PANEL, FOLDER_PANEL_ALPHA)?) };
+        Ok(())
+    }
 
     /// A plain white rounded box, `alpha` opaque.
     pub fn fill(&self, w: f32, h: f32, radius: f32, alpha: f32) -> Result<()> {
