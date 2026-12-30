@@ -14,7 +14,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::geo::Edge;
 use super::panel::{self, At};
-use super::stack::MOST_FILES;
 use crate::gfx::{Fonts, LayeredSurface};
 use crate::rainmeter::skin::{Item, Rgba, Scene, TextStyle};
 use crate::topbar::menus::Line;
@@ -26,6 +25,8 @@ const STEP: f32 = 58.0;
 const START_GAP: f32 = 10.0;
 /// How far the curve bends: this times the square of an item's place.
 const BEND: f32 = 2.2;
+/// A longer column bends no further than one of this many items.
+const MOST_CURVED: f32 = 7.0;
 const LABEL_HEIGHT: f32 = 24.0;
 const LABEL_PAD: f32 = 10.0;
 const LABEL_GAP: f32 = 8.0;
@@ -34,6 +35,8 @@ const TEXT_SIZE: f32 = 12.5;
 const EDGE_ROOM: f32 = 8.0;
 /// Each item starts this long after the one below it.
 const STAGGER_MS: f32 = 14.0;
+/// However many there are, the last one starts no later than this.
+const MOST_STAGGER_MS: f32 = 90.0;
 const FLIGHT_MS: f32 = 180.0;
 const HOVER_GROW: f32 = 1.12;
 const ESCAPE_KEY: i32 = 0x4641;
@@ -70,16 +73,28 @@ struct Entry {
 pub struct Spread {
     pub centres: Vec<(f32, f32)>,
     pub label_left: bool,
+    /// Side of each icon in 96-DPI units: smaller when the column would leave the screen.
+    pub icon: f32,
 }
 
 /// Lays `count` items on a curve that leaves the Dock's `icon`, the first one nearest to it.
 pub fn spread(icon: RECT, edge: Edge, screen: RECT, count: usize, scale: f32) -> Spread {
     let px = |v: f32| v * scale;
-    let (half, step, gap) = (px(ICON) / 2.0, px(STEP), px(START_GAP));
+    let gap = px(START_GAP);
     let mid_x = (icon.left + icon.right) as f32 / 2.0;
     let mid_y = (icon.top + icon.bottom) as f32 / 2.0;
     let last = count.saturating_sub(1) as f32;
-    let bend = px(BEND) * count as f32 * count as f32;
+    let full = px(STEP) * count as f32;
+    // A vertical Dock has no room above its upper icons: the column then runs downwards.
+    let (above, below) = match edge {
+        Edge::Bottom => (icon.top as f32 - gap - screen.top as f32, 0.0),
+        Edge::Left | Edge::Right => (mid_y + px(ICON) / 2.0 - screen.top as f32, screen.bottom as f32 - mid_y + px(ICON) / 2.0),
+    };
+    let up = full <= above || above >= below;
+    let fit = ((if up { above } else { below }) / full).min(1.0);
+    let (half, step) = (px(ICON) * fit / 2.0, px(STEP) * fit);
+    let curve = px(BEND) * (MOST_CURVED / count.max(1) as f32).powi(2).min(1.0);
+    let bend = curve * last * last;
     let (x0, y0, toward) = match edge {
         Edge::Bottom => {
             let toward = if mid_x + bend + half <= screen.right as f32 { 1.0 } else { -1.0 };
@@ -88,13 +103,11 @@ pub fn spread(icon: RECT, edge: Edge, screen: RECT, count: usize, scale: f32) ->
         Edge::Left => (icon.right as f32 + gap + half, mid_y, 1.0),
         Edge::Right => (icon.left as f32 - gap - half, mid_y, -1.0),
     };
-    // A vertical Dock has no room above its upper icons: the column then runs downwards.
-    let up = edge == Edge::Bottom || y0 - last * step - half >= screen.top as f32;
     let rise = if up { -step } else { step };
     let centres = (0..count)
         .map(|i| {
             let n = i as f32;
-            (x0 + toward * px(BEND) * n * n, y0 + rise * n)
+            (x0 + toward * curve * n * n, y0 + rise * n)
         })
         .collect();
     let label_left = match edge {
@@ -102,7 +115,7 @@ pub fn spread(icon: RECT, edge: Edge, screen: RECT, count: usize, scale: f32) ->
         Edge::Right => true,
         Edge::Bottom => mid_x - half - px(LABEL_GAP + LABEL_WIDEST) >= screen.left as f32,
     };
-    Spread { centres, label_left }
+    Spread { centres, label_left, icon: ICON * fit }
 }
 
 /// Overshoots a little before it settles.
@@ -112,13 +125,17 @@ fn spring(t: f32) -> f32 {
     1.0 + (BACK + 1.0) * u * u * u + BACK * u * u
 }
 
-/// How far item `i` is along its flight, 0 to 1.
-fn progress(i: usize, elapsed_ms: f32) -> f32 {
-    ((elapsed_ms - i as f32 * STAGGER_MS) / FLIGHT_MS).clamp(0.0, 1.0)
+fn stagger(count: usize) -> f32 {
+    STAGGER_MS.min(MOST_STAGGER_MS / count.saturating_sub(1).max(1) as f32)
+}
+
+/// How far item `i` of `count` is along its flight, 0 to 1.
+fn progress(i: usize, count: usize, elapsed_ms: f32) -> f32 {
+    ((elapsed_ms - i as f32 * stagger(count)) / FLIGHT_MS).clamp(0.0, 1.0)
 }
 
 fn flight_time(count: usize) -> f32 {
-    FLIGHT_MS + count.saturating_sub(1) as f32 * STAGGER_MS
+    FLIGHT_MS + count.saturating_sub(1) as f32 * stagger(count)
 }
 
 fn style() -> TextStyle {
@@ -163,13 +180,15 @@ struct Fan {
     from: (f32, f32),
     scale: f32,
     label_left: bool,
+    /// Side of each icon in 96-DPI units.
+    icon: f32,
     hover: Option<usize>,
     /// The item the button went down on, and where.
     pressed: Option<(usize, i32, i32)>,
 }
 
-fn label_box(centre: (f32, f32), width: f32, left: bool, scale: f32) -> (f32, f32, f32, f32) {
-    let (half, gap, w, h) = (ICON * scale / 2.0, LABEL_GAP * scale, width * scale, LABEL_HEIGHT * scale);
+fn label_box(centre: (f32, f32), width: f32, icon: f32, left: bool, scale: f32) -> (f32, f32, f32, f32) {
+    let (half, gap, w, h) = (icon * scale / 2.0, LABEL_GAP * scale, width * scale, LABEL_HEIGHT * scale);
     let x = if left { centre.0 - half - gap - w } else { centre.0 + half + gap };
     (x, centre.1 - h / 2.0, w, h)
 }
@@ -178,10 +197,11 @@ impl Fan {
     fn create(at: &At, folder: &str, files: &[(String, PathBuf)]) -> Result<Self> {
         let mut fonts = Fonts::new()?;
         let style = style();
-        let mut entries: Vec<Entry> = files.iter().take(MOST_FILES).map(|(name, path)| Entry { label: name.clone(), path: path.clone(), is_folder_link: false }).collect();
+        let mut entries: Vec<Entry> = files.iter().map(|(name, path)| Entry { label: name.clone(), path: path.clone(), is_folder_link: false }).collect();
         entries.push(Entry { label: "Open in Explorer".into(), path: PathBuf::from(folder), is_folder_link: true });
         let scale = at.scale;
         let spread = spread(at.icon, at.edge, at.screen, entries.len(), scale);
+        let icon = spread.icon;
         let widest = LABEL_WIDEST - 2.0 * LABEL_PAD;
         let measured: Vec<(Entry, (f32, f32), f32)> = entries
             .into_iter()
@@ -194,10 +214,10 @@ impl Fan {
             .collect();
 
         let start = ((at.icon.left + at.icon.right) as f32 / 2.0, (at.icon.top + at.icon.bottom) as f32 / 2.0);
-        let half = ICON * HOVER_GROW * scale / 2.0;
+        let half = icon * HOVER_GROW * scale / 2.0;
         let mut bounds = (start.0 - half, start.1 - half, start.0 + half, start.1 + half);
         for (_, c, width) in &measured {
-            let (lx, _, lw, _) = label_box(*c, *width, spread.label_left, scale);
+            let (lx, _, lw, _) = label_box(*c, *width, icon, spread.label_left, scale);
             bounds = (bounds.0.min(c.0 - half).min(lx), bounds.1.min(c.1 - half), bounds.2.max(c.0 + half).max(lx + lw), bounds.3.max(c.1 + half));
         }
         let room = EDGE_ROOM * scale;
@@ -207,14 +227,14 @@ impl Fan {
             .into_iter()
             .map(|(entry, c, label_width)| {
                 let centre = (c.0 - pos.x as f32, c.1 - pos.y as f32);
-                let (lx, _, lw, _) = label_box(centre, label_width, spread.label_left, scale);
-                let half = ICON * scale / 2.0;
+                let (lx, _, lw, _) = label_box(centre, label_width, icon, spread.label_left, scale);
+                let half = icon * scale / 2.0;
                 let area = RECT { left: lx.min(centre.0 - half) as i32, top: (centre.1 - half) as i32, right: (lx + lw).max(centre.0 + half) as i32, bottom: (centre.1 + half) as i32 };
                 Card { entry, centre, label_width, area }
             })
             .collect();
         let from = (start.0 - pos.x as f32, start.1 - pos.y as f32);
-        Ok(Self { hwnd: unsafe { create_window()? }, surface: LayeredSurface::new()?, fonts, cards, pos, size, from, scale, label_left: spread.label_left, hover: None, pressed: None })
+        Ok(Self { hwnd: unsafe { create_window()? }, surface: LayeredSurface::new()?, fonts, cards, pos, size, from, scale, label_left: spread.label_left, icon, hover: None, pressed: None })
     }
 
     fn scene(&self, elapsed_ms: f32) -> Scene {
@@ -222,17 +242,17 @@ impl Fan {
         let s = self.scale;
         let mut items = Vec::new();
         for (i, card) in self.cards.iter().enumerate() {
-            let t = progress(i, elapsed_ms);
+            let t = progress(i, self.cards.len(), elapsed_ms);
             if t <= 0.0 {
                 continue;
             }
             let k = spring(t);
             let at = (self.from.0 + (card.centre.0 - self.from.0) * k, self.from.1 + (card.centre.1 - self.from.1) * k);
             let grow = if self.hover == Some(i) { HOVER_GROW } else { 1.0 };
-            let side = ICON * (0.6 + 0.4 * k) * grow;
+            let side = self.icon * (0.6 + 0.4 * k) * grow;
             let path = format!("icon:{}", card.entry.path.display());
             items.push(Item::Image { path, x: at.0 / s - side / 2.0, y: at.1 / s - side / 2.0, w: side, h: side, alpha: t, tint: WHITE });
-            let (lx, ly, lw, lh) = label_box(at, card.label_width, self.label_left, s);
+            let (lx, ly, lw, lh) = label_box(at, card.label_width, self.icon, self.label_left, s);
             let mut fill = if self.hover == Some(i) { PILL_PICKED } else { PILL };
             fill[3] *= t;
             items.push(Item::Rect { x: lx / s, y: ly / s, w: lw / s, h: lh / s, radius: LABEL_HEIGHT / 2.0, fill, stroke: [1.0, 1.0, 1.0, 0.14 * t], stroke_width: 1.0 });
@@ -355,7 +375,7 @@ impl Fan {
     }
 
     fn menu(&mut self, at: &At, i: usize) -> Option<Chosen> {
-        let line = |label: &str, pick| Line::Item { label: label.into(), hint: "", act: Some(pick) };
+        let line = |label: &str, pick| Line::Item { label: label.into(), hint: "".into(), act: Some(pick) };
         let lines = vec![line("Open", Pick::Open), line("Show in Folder", Pick::Show), Line::Separator, line("Move to Recycle Bin", Pick::Recycle)];
         let place = At { icon: self.on_screen(self.cards[i].area), edge: at.edge, screen: at.screen, scale: at.scale };
         // The menu watches the mouse and Escape itself.
@@ -557,6 +577,14 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_column_shrinks_to_stay_on_screen() {
+        let s = spread(icon(900, 1040), Edge::Bottom, SCREEN, 16, 1.25);
+        assert!(s.icon < ICON);
+        assert!(s.centres.iter().all(|c| c.1 - s.icon * 1.25 / 2.0 >= 0.0 && c.0 >= 0.0 && c.0 <= 1920.0));
+        assert_eq!(spread(icon(900, 1040), Edge::Bottom, SCREEN, 7, 1.25).icon, ICON);
+    }
+
+    #[test]
     fn a_side_dock_keeps_the_column_on_screen() {
         let left = spread(icon(30, 900), Edge::Left, SCREEN, 7, 1.0);
         assert!(!left.label_left);
@@ -570,8 +598,8 @@ mod tests {
     fn the_spring_starts_at_rest_overshoots_and_settles() {
         assert!(spring(0.0).abs() < 1e-6 && (spring(1.0) - 1.0).abs() < 1e-6);
         assert!((0..100).any(|i| spring(i as f32 / 100.0) > 1.0));
-        assert_eq!((progress(3, 0.0), progress(3, flight_time(7))), (0.0, 1.0));
-        assert!(flight_time(MOST_FILES + 1) < 300.0);
+        assert_eq!((progress(3, 7, 0.0), progress(3, 7, flight_time(7))), (0.0, 1.0));
+        assert!(flight_time(16) <= FLIGHT_MS + MOST_STAGGER_MS);
     }
 
     /// `LUMEN_FAN_OUT=fan.raw cargo test -p lumen -- --ignored the_fan_is_drawn`
@@ -583,7 +611,7 @@ mod tests {
         let folder = std::env::temp_dir().join("lumen-fan-picture");
         std::fs::create_dir_all(&folder).expect("a folder");
         let folder_name = folder.display().to_string();
-        let files: Vec<_> = ["notes.txt", "holiday photo.jpg", "setup.exe", "a very long report name that keeps going for a while (final).pdf", "archive.zip", "song.mp3"]
+        let files: Vec<_> = ["notes.txt", "holiday photo.jpg", "setup.exe", "a very long report name that keeps going for a while (final).pdf", "archive.zip", "song.mp3", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt", "h.txt", "i.txt", "j.txt"]
             .iter()
             .map(|n| (n.to_string(), folder.join(n)))
             .collect();

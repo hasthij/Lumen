@@ -33,6 +33,13 @@ pub struct IconLoader {
     cache: HashMap<String, Option<Arc<Pixels>>>,
 }
 
+/// The most bytes an icon may take and still be kept while the launcher is closed.
+const KEPT_BYTES: usize = 64 * 64 * 4;
+
+fn drop_large(cache: &mut HashMap<String, Option<Arc<Pixels>>>) {
+    cache.retain(|_, pixels| pixels.as_ref().is_none_or(|p| p.data.len() <= KEPT_BYTES));
+}
+
 /// Cache key: one per extension for plain files, per item for apps, programs and folders
 /// with their own icons.
 pub fn key_for(target: &str) -> String {
@@ -66,7 +73,7 @@ impl IconLoader {
             }
             let wic: Option<IWICImagingFactory> = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
             while let Ok((key, target, px)) = rx.recv() {
-                let pixels = wic.as_ref().and_then(|w| unsafe { load(w, &target, px) });
+                let pixels = wic.as_ref().and_then(|w| unsafe { super::icon_helper::load(w, &target, px) });
                 if let Ok(mut r) = out.lock() {
                     r.push((key, pixels));
                 }
@@ -102,6 +109,12 @@ impl IconLoader {
             self.cache.insert(key, pixels.map(Arc::new));
         }
         any
+    }
+
+    /// Drops the large preview pictures of a closed launcher; the list icons stay, so it
+    /// still reopens at once.
+    pub fn drop_large(&mut self) {
+        drop_large(&mut self.cache);
     }
 
     /// Icons were decoded for a different size (DPI change).
@@ -156,5 +169,20 @@ mod fit_tests {
         assert_eq!(fit(108, 192, 96), (54, 96));
         assert_eq!(fit(32, 32, 96), (96, 96));
         assert_eq!(fit(4000, 1, 96), (96, 1));
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn closing_drops_only_the_large_pictures() {
+        let icon = |side: u32| Some(Arc::new(Pixels { w: side, h: side, data: vec![0; (side * side * 4) as usize] }));
+        let mut cache = HashMap::from([("small".to_string(), icon(40)), ("limit".to_string(), icon(64)), ("large".to_string(), icon(160)), ("missing".to_string(), None)]);
+        drop_large(&mut cache);
+        let mut kept: Vec<_> = cache.keys().map(String::as_str).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["limit", "missing", "small"]);
     }
 }

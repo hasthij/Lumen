@@ -177,6 +177,21 @@ impl Clock {
         self.flag(FLAG_RAISED)
     }
 
+    /// Puts the skin back where it belongs after Explorer has reordered its windows. A desktop
+    /// that ended up over the skin (Show Desktop without a focus change we saw) would hide it
+    /// completely, so it is lifted back above.
+    pub fn settle(&mut self) {
+        if !self.shown || self.moving {
+            return;
+        }
+        if self.flag(FLAG_RAISED) {
+            self.place();
+        } else if covered_by_desktop(self.hwnd) {
+            crate::info!("skin was behind the desktop, lifting it");
+            self.set_desktop_in_front(true);
+        }
+    }
+
     /// Puts the window where its state says it belongs in the z-order.
     pub fn place(&self) {
         let z = |after: HWND| unsafe {
@@ -264,6 +279,7 @@ impl Clock {
         if self.moving && self.shown {
             self.read_position();
         }
+        self.settle();
         let display = display_scale();
         let scale = display * self.cfg.size.clamp(0.3, 4.0);
         self.set_hits(&scene, scale);
@@ -463,6 +479,43 @@ fn slot_above_desktop(hwnd: HWND) -> Option<HWND> {
     }
 }
 
+/// Is a desktop window over `hwnd` in the z-order?
+fn covered_by_desktop(hwnd: HWND) -> bool {
+    let mine = window_rect(hwnd);
+    let top_down = std::iter::successors(unsafe { GetTopWindow(None).ok() }, |w| unsafe { GetWindow(*w, GW_HWNDNEXT).ok() });
+    buried(
+        top_down.map(|w| {
+            let desktop = unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && has_class(w, &["Progman", "WorkerW"]) && overlaps(window_rect(w), mine);
+            (w, desktop)
+        }),
+        hwnd,
+    )
+}
+
+/// Walking down from the top: a desktop met before `me` lies over it.
+fn buried<T: PartialEq>(top_down: impl Iterator<Item = (T, bool)>, me: T) -> bool {
+    for (window, desktop) in top_down {
+        if window == me {
+            return false;
+        }
+        if desktop {
+            return true;
+        }
+    }
+    false
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    // A window that is gone keeps the empty rectangle, which overlaps nothing.
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    r
+}
+
+fn overlaps(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
 fn overrides(cfg: &ClockConfig) -> Overrides {
     let color = crate::theme::parse_hex(&cfg.color).map(|c| {
         let b = |v: f32| (v * 255.0).round() as u8;
@@ -619,6 +672,13 @@ mod snap_tests {
     #[test]
     fn far_edge_catches_the_right_margin() {
         assert_eq!(snap_axis(1480, 400, 0, 1920, 24, 40), 1920 - 400 - 24);
+    }
+
+    #[test]
+    fn a_skin_is_buried_only_when_a_desktop_is_above_it() {
+        assert!(buried([(1, false), (2, true), (3, false)].into_iter(), 3));
+        assert!(!buried([(1, false), (3, false), (2, true)].into_iter(), 3));
+        assert!(!buried(std::iter::empty::<(u8, bool)>(), 3));
     }
 
     #[test]

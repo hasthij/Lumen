@@ -16,6 +16,7 @@ use super::geo::{Geo, BOUNCE};
 use super::items::{self, Entry, Kind, Win};
 use super::layout::{self, Cell, Lens, Placed, Spring};
 use super::overlay::Overlay;
+use super::peek::Peek;
 use super::previews::Previews;
 use super::render::{Face, Picture, Renderer, Style};
 use super::window::{self, Event};
@@ -123,7 +124,7 @@ pub struct Stage {
     /// 0 magnifies as set, 1 the other way round.
     flip: Spring,
     /// Windows asks for no transparency.
-    solid: bool,
+    pub solid: bool,
     /// Where the mouse was last inside the Dock.
     pub cursor: f32,
     /// The mouse is over the input window, and in the visible shape of the Dock.
@@ -148,6 +149,10 @@ pub struct Stage {
 
     pub overlay: Overlay,
     previews: Previews,
+    /// The windows of the app under the mouse, while they are on show.
+    pub peek: Option<Peek>,
+    /// The item whose windows show if the mouse stays on it.
+    pub peek_pending: String,
     pub still: bool,
     pub edge: system::Edges,
     last: Instant,
@@ -195,6 +200,8 @@ impl Stage {
             resizing: None,
             overlay: Overlay::default(),
             previews: Previews::default(),
+            peek: None,
+            peek_pending: String::new(),
             still: apps::reduced_motion(),
             solid: false,
             edge,
@@ -389,6 +396,7 @@ impl Stage {
         }
         self.paint_items();
         self.settle_places(&before);
+        self.peek_refresh();
     }
 
     /// Where every item is now, to slide from there after a change.
@@ -429,7 +437,7 @@ impl Stage {
             Kind::Clock => format!("#clock:{:?}", self.clock),
             Kind::App => format!("app:{}|{}", items::identity(&e.app), e.app.icon),
             Kind::Window => format!("window:{}|{}", items::identity(&e.app), e.app.icon),
-            Kind::File => e.key.clone(),
+            Kind::File | Kind::Downloads => e.key.clone(),
         }
     }
 
@@ -550,9 +558,6 @@ impl Stage {
                 Done::Windows(wins) => self.windows_changed(wins),
                 Done::TaskbarPins(pins) => {
                     self.cfg.seeded = true;
-                    if self.cfg.files.is_empty() {
-                        self.cfg.files.extend(downloads());
-                    }
                     if self.cfg.pinned.is_empty() {
                         self.cfg.pinned = pins;
                     }
@@ -572,8 +577,7 @@ impl Stage {
                 items::remember(&mut self.recents, &w.app);
             }
         }
-        let effects = self.effects();
-        self.overlay.watch(&wins, effects);
+        self.overlay.watch(&wins);
         if wins != self.wins {
             self.wins = wins;
             // The item in the hand must not be moved away under it.
@@ -610,6 +614,8 @@ impl Stage {
                 self.watcher.send(Job::Windows);
             }
             window::TIMER_HOLD => self.held_long(),
+            window::TIMER_PEEK => self.peek_open(),
+            window::TIMER_PEEK_CLOSE => self.peek_close_if_away(),
             window::TIMER_KEYBOARD => self.leave_keyboard(),
             window::TIMER_DRAG => self.watch_escape(),
             window::TIMER_DESKTOP => {
@@ -677,6 +683,7 @@ impl Stage {
         window::show(self.input, !full);
         self.previews.show(!full);
         if full {
+            self.peek_close();
             self.over = false;
             self.overlay.close();
         } else {
@@ -737,6 +744,7 @@ impl Stage {
         // Built again on the next second.
         self.picture = None;
         self.previews.close();
+        self.peek_close();
     }
 
     // ---- Every frame -----------------------------------------------------------------------
@@ -772,7 +780,7 @@ impl Stage {
         }
     }
 
-    fn busy_with_user(&self) -> bool {
+    pub fn busy_with_user(&self) -> bool {
         self.press.is_some() || self.drag.is_some() || self.menu_open || self.files_over || self.resizing.is_some()
     }
 
@@ -815,6 +823,13 @@ impl Stage {
         let size = SizeInt32 { Width: area.right - area.left, Height: area.bottom - area.top };
         let pixels = capture::pixels(&p.scene(size)?, size, pump)?;
         Ok((size.Width as u32, size.Height as u32, pixels))
+    }
+
+    /// For a Dock going to sleep.
+    pub fn trim(&self) {
+        if let Some(p) = &self.picture {
+            p.trim();
+        }
     }
 
     /// The first frame after a pause must not count the pause as animation time.
@@ -896,7 +911,7 @@ impl Stage {
     }
 
     fn should_hide(&mut self) -> bool {
-        if !self.hiding() || self.inside || self.busy_with_user() || self.items.iter().any(|i| alerting(&i.bounce)) {
+        if !self.hiding() || self.inside || self.peek.is_some() || self.busy_with_user() || self.items.iter().any(|i| alerting(&i.bounce)) {
             self.left_at = None;
             return false;
         }
@@ -1013,6 +1028,8 @@ impl Stage {
         let hovered = if self.inside || self.hover.pos > 0.0 { self.item_at(self.cursor) } else { None };
         let item = hovered.map(|i| (i, &self.items[i]));
         let text = match (&self.files_target, item) {
+            // The pane of windows stands where the name would.
+            _ if self.peek.is_some() => String::new(),
             (Some(t), _) => self.hint(t),
             (_, Some((_, i))) if i.entry.kind == Kind::Clock => self.clock.2.clone(),
             (_, Some((_, i))) => i.entry.name.clone(),
@@ -1065,8 +1082,15 @@ impl Stage {
             Event::Mouse => {
                 self.leave_keyboard();
                 self.mouse(true);
+                self.peek_follow();
             }
-            Event::MouseLeft => self.mouse(false),
+            Event::MouseLeft => {
+                self.mouse(false);
+                self.peek_left();
+            }
+            Event::PeekMouse => self.peek_mouse(),
+            Event::PeekLeft => self.peek_left_pane(),
+            Event::PeekUp(b) => self.peek_up(b),
             Event::Down(b) => self.down(b),
             Event::Up(b) => self.up(b),
             Event::CaptureLost => self.capture_lost(),
@@ -1079,10 +1103,8 @@ impl Stage {
             Event::Timer(id) => self.timer(id),
             Event::Windows => self.ask_windows(),
             Event::Flash(h) => self.flash(h),
-            Event::Minimized(h) => {
-                self.minimized(h);
-                self.ask_windows();
-            }
+            // Windows plays its own animation for this; a picture flown in afterwards would twitch.
+            Event::Minimized => self.ask_windows(),
             Event::Restored(h) => {
                 self.overlay.opened_elsewhere(h);
                 self.ask_windows();
@@ -1108,11 +1130,6 @@ impl Item {
             b.until = (b.t / BOUNCE_SECONDS).ceil() * BOUNCE_SECONDS;
         }
     }
-}
-
-fn downloads() -> Option<String> {
-    let path = std::path::PathBuf::from(std::env::var_os("USERPROFILE")?).join("Downloads");
-    path.is_dir().then(|| path.display().to_string())
 }
 
 /// A program or folder on a disk that is not there any more.

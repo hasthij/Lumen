@@ -71,6 +71,7 @@ pub fn sample(speaker: &mut Speaker) -> State {
         camera,
         solid: crate::dock::reduced_transparency(),
         off: Default::default(),
+        native: Vec::new(),
         clock: clock(),
         battery: battery(),
         volume: volume(speaker),

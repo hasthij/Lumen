@@ -25,6 +25,14 @@ pub struct TopBarConfig {
     pub menus: bool,
     pub search: bool,
     pub battery_percent: bool,
+    /// The status icons on the right, each on its own.
+    pub snap: bool,
+    pub tray: bool,
+    pub battery: bool,
+    pub volume: bool,
+    pub wifi: bool,
+    pub controls: bool,
+    pub clock: bool,
 }
 
 impl TopBarConfig {
@@ -35,7 +43,7 @@ impl TopBarConfig {
 
 impl Default for TopBarConfig {
     fn default() -> Self {
-        Self { autohide: "smart".into(), tint: crate::look::DARK_TINT.into(), opacity: 75, blur: true, menus: true, search: true, battery_percent: true }
+        Self { autohide: "smart".into(), tint: crate::look::DARK_TINT.into(), opacity: 75, blur: true, menus: true, search: true, battery_percent: true, snap: true, tray: true, battery: true, volume: true, wifi: true, controls: true, clock: true }
     }
 }
 
@@ -411,11 +419,13 @@ pub struct TaskbarLook {
     pub color: String,
     /// Tint opacity, 0-1.
     pub opacity: f32,
+    /// How much acrylic evens out what is behind it, 0-1 (menus and flyouts only).
+    pub frost: f32,
 }
 
 impl Default for TaskbarLook {
     fn default() -> Self {
-        Self { mode: "clear".into(), color: "#000000".into(), opacity: 0.3 }
+        Self { mode: "clear".into(), color: "#000000".into(), opacity: 0.3, frost: 0.5 }
     }
 }
 
@@ -433,13 +443,17 @@ pub struct TaskbarConfig {
     /// The Start menu itself (`start` above is the taskbar while it is open).
     pub start_menu: TaskbarLook,
     pub notifications: TaskbarLook,
+    /// The Search flyout.
+    pub search: TaskbarLook,
+    /// The Wi-Fi, volume and media flyout.
+    pub quick_settings: TaskbarLook,
 }
 
 impl Default for TaskbarConfig {
     fn default() -> Self {
         // Mirrors the TranslucentTB setup this replaces: clear, but normal in Task View.
         let normal = TaskbarLook { mode: "normal".into(), ..Default::default() };
-        Self { desktop: TaskbarLook::default(), maximized: TaskbarLook::default(), start: TaskbarLook::default(), task_view: normal.clone(), start_menu: normal.clone(), notifications: normal }
+        Self { desktop: TaskbarLook::default(), maximized: TaskbarLook::default(), start: TaskbarLook::default(), task_view: normal.clone(), start_menu: normal.clone(), notifications: normal.clone(), search: normal.clone(), quick_settings: normal }
     }
 }
 
@@ -503,6 +517,8 @@ pub struct LauncherConfig {
     pub ignore_in_fullscreen: bool,
     /// Launcher size multiplier on top of the display scaling (1.0 = normal).
     pub scale: f32,
+    /// Frosted glass behind the launcher, whatever the backdrop of the other windows.
+    pub glass: bool,
     /// Open/close animation: "none", "fade", "slide_up", "slide_down" or "zoom".
     pub animation: String,
     /// Animation length in milliseconds (kept short so it never feels slow).
@@ -558,6 +574,7 @@ impl Default for LauncherConfig {
             max_results: 6,
             ignore_in_fullscreen: true,
             scale: 1.0,
+            glass: false,
             animation: "fade".into(),
             animation_ms: 140,
             web_fallback: true,

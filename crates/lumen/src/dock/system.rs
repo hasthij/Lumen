@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindowAsync, GWL_EXSTYLE,
+    FindWindowExW, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindowAsync, GWL_EXSTYLE,
     LWA_ALPHA, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNA, WS_EX_LAYERED,
 };
 
@@ -281,17 +281,20 @@ fn is_taskbar_class(name: &str) -> bool {
     name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
 }
 
-/// An auto-hidden taskbar slides off the screen and builds no buttons there, so it has to be
-/// told to stay while its arrow is pressed.
+/// The last resort when the taskbar does not slide in: told to stay, it comes up, but it also
+/// takes room from the desktop, which moves maximized windows.
 fn lifted(state: u32) -> u32 {
     state & !ABS_AUTOHIDE
 }
 
 /// Shows the hidden main taskbar without it being seen, until dropped.
+///
+/// An auto-hidden taskbar slides off the screen and builds no buttons there. Giving it the focus
+/// slides it back and leaves the desktop as it is.
 pub struct Reveal {
     bar: HWND,
-    /// How Explorer had it, to put back.
-    state: u32,
+    /// How Explorer had it, to put back if the auto-hide had to be lifted.
+    lifted_from: Option<u32>,
 }
 
 impl Reveal {
@@ -304,20 +307,42 @@ impl Reveal {
         if REVEALED.swap(true, Ordering::Relaxed) {
             return None;
         }
-        let state = taskbar_state();
         set_opacity(bar, 0);
-        set_taskbar_state(bar, lifted(state));
         unsafe {
             let _ = ShowWindowAsync(bar, SW_SHOWNA);
         }
-        Some(Self { bar, state })
+        let shown = Self { bar, lifted_from: None };
+        shown.focus();
+        Some(shown)
+    }
+
+    /// Asks for the slide again; Windows may refuse the focus the first time.
+    pub fn focus(&self) {
+        // A refusal shows as a taskbar that never comes up, which the caller handles.
+        unsafe {
+            let _ = SetForegroundWindow(self.bar);
+        }
+    }
+
+    /// Whether the taskbar takes room from the desktop while this lives.
+    pub fn takes_room(&self) -> bool {
+        self.lifted_from.is_some()
+    }
+
+    /// Stops the taskbar hiding itself for as long as this lives.
+    pub fn lift(&mut self) {
+        if self.lifted_from.is_none() {
+            let state = taskbar_state();
+            set_taskbar_state(self.bar, lifted(state));
+            self.lifted_from = Some(state);
+        }
     }
 }
 
 impl Drop for Reveal {
     fn drop(&mut self) {
-        if CONCEALED.load(Ordering::Relaxed) {
-            set_taskbar_state(self.bar, self.state);
+        if let Some(state) = self.lifted_from.filter(|_| CONCEALED.load(Ordering::Relaxed)) {
+            set_taskbar_state(self.bar, state);
         }
         REVEALED.store(false, Ordering::Relaxed);
         if CONCEALED.load(Ordering::Relaxed) {
@@ -367,6 +392,12 @@ pub fn restore_taskbar() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lifted_auto_hide_takes_room_from_the_desktop() {
+        assert!(!Reveal { bar: HWND::default(), lifted_from: None }.takes_room());
+        assert!(Reveal { bar: HWND::default(), lifted_from: Some(0) }.takes_room());
+    }
 
     #[test]
     fn only_taskbars_are_sent_away() {

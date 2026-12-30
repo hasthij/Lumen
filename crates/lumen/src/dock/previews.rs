@@ -133,6 +133,11 @@ impl Previews {
         }
     }
 
+    /// Puts the picture of `hwnd` into `space`, as large as it goes and resting on its bottom edge.
+    pub fn dress_box(&mut self, owner: HWND, area: RECT, hwnd: isize, space: Rect) {
+        self.put(owner, area, hwnd, Rect::new(space.x, space.y, space.w, space.h / PICTURE));
+    }
+
     /// False when there is no picture of the window.
     fn put(&mut self, owner: HWND, area: RECT, hwnd: isize, at: Rect) -> bool {
         if self.host.is_none() {

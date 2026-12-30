@@ -6,9 +6,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -30,6 +31,10 @@ pub enum Event {
     /// The mouse is over the Dock's window; where exactly is read when the frame is drawn.
     Mouse,
     MouseLeft,
+    /// The same three for the pane of an app's windows.
+    PeekMouse,
+    PeekLeft,
+    PeekUp(Button),
     Down(Button),
     Up(Button),
     CaptureLost,
@@ -40,7 +45,7 @@ pub enum Event {
     /// A window opened, closed, came to the front or changed its title.
     Windows,
     Flash(isize),
-    Minimized(isize),
+    Minimized,
     Restored(isize),
     /// Another window finished moving, or a different one is in front.
     Moved,
@@ -70,6 +75,10 @@ pub const TIMER_COVER: usize = 7;
 pub const TIMER_HOLD: usize = 8;
 pub const TIMER_DRAG: usize = 9;
 pub const TIMER_KEYBOARD: usize = 10;
+/// The mouse has rested on an app long enough to be shown its windows.
+pub const TIMER_PEEK: usize = 11;
+/// The mouse left the app and its pane.
+pub const TIMER_PEEK_CLOSE: usize = 12;
 pub const COVER_MS: u32 = 200;
 const DESKTOP_DELAY_MS: u32 = 400;
 const TASKBAR_DELAY_MS: u32 = 1500;
@@ -85,6 +94,7 @@ const HSHELL_FLASH: usize = 0x8006;
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static PEEK_TRACKING: Cell<bool> = const { Cell::new(false) };
     static SHELL_HOOK: Cell<u32> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// The separator's cursor says it can be dragged.
@@ -94,7 +104,7 @@ thread_local! {
 pub fn push(e: Event) {
     EVENTS.with_borrow_mut(|q| {
         // Repeats of these carry nothing new.
-        if q.back() != Some(&e) || matches!(e, Event::Down(_) | Event::Up(_)) {
+        if q.back() != Some(&e) || matches!(e, Event::Down(_) | Event::Up(_) | Event::PeekUp(_)) {
             q.push_back(e);
         }
     });
@@ -119,9 +129,21 @@ pub fn pump() {
     }
 }
 
-/// Sleeps until something happens and handles it. False when waiting is no longer possible.
-pub fn wait() -> bool {
+/// Sleeps until something happens and handles it, or until `limit` has passed. False when
+/// waiting is no longer possible.
+pub fn wait(limit: Option<Duration>) -> bool {
     unsafe {
+        if let Some(limit) = limit {
+            // Rounded up, so the caller does not wake just short of its time and sleep again.
+            let ms = u32::try_from(limit.as_millis() + 1).unwrap_or(u32::MAX - 1);
+            let woke = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if woke == WAIT_TIMEOUT {
+                return true;
+            }
+            if woke == WAIT_FAILED {
+                return false;
+            }
+        }
         let mut msg = MSG::default();
         if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
             return false;
@@ -150,11 +172,17 @@ pub fn create_display() -> Result<HWND> {
     }
 }
 
+/// The window property that keeps Windows from treating a window as a fullscreen app.
+const NON_RUDE: PCWSTR = w!("NonRudeHWND");
+
 /// A window over the whole monitor for windows flying into the Dock, right behind the Dock.
 pub fn create_effect(mon: RECT, dock: HWND) -> Result<HWND> {
     unsafe {
         let hwnd = create(w!("LumenDockEffect"), Some(display_proc), WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, HWND::default())?;
-        let ready = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+        // A window this size counts as a fullscreen app unless it says otherwise: the taskbar
+        // steps back and the Dock and top bar hide, so the whole screen jumps.
+        let ready = SetPropW(hwnd, NON_RUDE, HANDLE(1 as _))
+            .and_then(|()| SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA))
             .and_then(|()| SetWindowPos(hwnd, dock, mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top, SWP_NOACTIVATE | SWP_SHOWWINDOW));
         if let Err(e) = ready {
             let _ = DestroyWindow(hwnd);
@@ -176,6 +204,32 @@ pub fn create_preview(owner: HWND, area: RECT) -> Result<HWND> {
         place(hwnd, area);
         show(hwnd, true);
         Ok(hwnd)
+    }
+}
+
+/// The pane of an app's windows. Destroyed when it closes.
+pub fn create_peek() -> Result<HWND> {
+    PEEK_TRACKING.set(false);
+    unsafe { create(w!("LumenDockPeek"), Some(peek_proc), WINDOW_EX_STYLE(0), HWND::default()) }
+}
+
+unsafe extern "system" fn peek_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            if !PEEK_TRACKING.replace(true) {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                PEEK_TRACKING.set(TrackMouseEvent(&mut t).is_ok());
+            }
+            note(Event::PeekMouse)
+        }
+        WM_MOUSELEAVE => {
+            PEEK_TRACKING.set(false);
+            note(Event::PeekLeft)
+        }
+        WM_LBUTTONUP => note(Event::PeekUp(Button::Left)),
+        WM_MBUTTONUP => note(Event::PeekUp(Button::Middle)),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -342,9 +396,25 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
     let id = hwnd.0 as isize;
     match event {
         EVENT_OBJECT_SHOW => system::shown(hwnd),
-        EVENT_SYSTEM_MINIMIZESTART => push(Event::Minimized(id)),
+        EVENT_SYSTEM_MINIMIZESTART => push(Event::Minimized),
         EVENT_SYSTEM_MINIMIZEEND => push(Event::Restored(id)),
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND => push(Event::Moved),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effect_window_is_not_mistaken_for_a_fullscreen_app() {
+        // Far off every screen, so nothing shows while the test runs.
+        let away = RECT { left: -32000, top: -32000, right: -31999, bottom: -31999 };
+        let hwnd = create_effect(away, HWND::default()).expect("effect window");
+        unsafe {
+            assert!(!GetPropW(hwnd, NON_RUDE).is_invalid());
+            DestroyWindow(hwnd).expect("destroy");
+        }
     }
 }

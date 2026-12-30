@@ -74,6 +74,8 @@ pub struct Worker {
     /// Sessions in the order they first appeared: the first one is the "main" one.
     pub state: Arc<Mutex<Vec<Media>>>,
     pub active: Arc<AtomicBool>,
+    /// Set while Windows' own media service refuses to list players.
+    pub broken: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -83,10 +85,15 @@ impl Worker {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicBool::new(false));
-        let (s, a) = (state.clone(), active.clone());
+        let broken = Arc::new(AtomicBool::new(false));
+        let (s, a, b) = (state.clone(), active.clone(), broken.clone());
         let h = hwnd.0 as usize;
-        let handle = std::thread::spawn(move || run(rx, s, a, h, msg));
-        Worker { tx, state, active, handle: Some(handle) }
+        let handle = std::thread::Builder::new()
+            .name("lumen-media".into())
+            .spawn(move || run(rx, s, a, b, h, msg))
+            .map_err(|e| crate::warn!("media: could not start the worker ({e})"))
+            .ok();
+        Worker { tx, state, active, broken, handle }
     }
 
     pub fn send(&self, c: Cmd) {
@@ -102,12 +109,12 @@ impl Drop for Worker {
     }
 }
 
-fn run(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc<AtomicBool>, hwnd: usize, msg: u32) {
+fn run(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc<AtomicBool>, broken: Arc<AtomicBool>, hwnd: usize, msg: u32) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     // Every COM object lives inside `run_inner`, so all are released before CoUninitialize.
-    run_inner(rx, state, active, hwnd, msg);
+    run_inner(rx, state, active, broken, hwnd, msg);
     unsafe { CoUninitialize() };
 }
 
@@ -129,7 +136,7 @@ struct Slot {
     lookups: u32,
 }
 
-fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc<AtomicBool>, hwnd: usize, msg: u32) {
+fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc<AtomicBool>, broken: Arc<AtomicBool>, hwnd: usize, msg: u32) {
     let mut windows_media = Sessions::default();
     windows_media.ask();
     let notify = || unsafe {
@@ -168,6 +175,9 @@ fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc
             }
         };
         windows_media.take_answer();
+        if broken.swap(windows_media.failing, Ordering::Relaxed) != windows_media.failing {
+            notify();
+        }
         let mut sessions = windows_media.manager.as_ref().map(list).unwrap_or_default();
         if sessions.is_empty() {
             // A manager made before any app registered can stay empty, so a fresh one is asked
@@ -233,9 +243,12 @@ fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc
                     last_playing = true;
                 } else {
                     // Tray-minimised Spotify has no track window: judge by whether it makes sound.
-                    last_playing = last_track.is_some() && spotify_audible();
+                    last_playing = spotify_audible();
                 }
-                if let Some((title, artist)) = last_track.clone() {
+                // A paused Spotify names no track, but it still gets a card with a play button.
+                {
+                    let known = last_track.is_some();
+                    let (title, artist) = shown_track(last_track.as_ref());
                     let key = format!("{artist}\u{1}{title}");
                     if key != fb_key {
                         fb_key = key.clone();
@@ -250,7 +263,7 @@ fn run_inner(rx: mpsc::Receiver<Cmd>, state: Arc<Mutex<Vec<Media>>>, active: Arc
                         _ => (None, 0.0),
                     };
                     // A failed lookup (network blip, no match) is retried every 4 s, up to 8 times.
-                    if art.is_none() && fb_tries < 8 && Instant::now() >= fb_retry && !fb_busy.swap(true, Ordering::AcqRel) {
+                    if known && art.is_none() && fb_tries < 8 && Instant::now() >= fb_retry && !fb_busy.swap(true, Ordering::AcqRel) {
                         fb_tries += 1;
                         fb_retry = Instant::now() + Duration::from_secs(4);
                         let (slot, busy, key, q) = (fb_art.clone(), fb_busy.clone(), fb_key.clone(), format!("{artist} {title}"));
@@ -349,6 +362,7 @@ pub fn app_name(id: &str) -> String {
 /// Minimum gap between rebuilding the session manager while no app has a media session.
 const MANAGER_REBUILD: Duration = Duration::from_secs(3);
 /// Windows' media service can stop answering; a question this old is given up on.
+const FAILING_REBUILD: Duration = Duration::from_secs(60);
 const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 /// The system's list of players, asked for without ever waiting on it.
@@ -362,7 +376,7 @@ struct Sessions {
 
 impl Sessions {
     fn ask(&mut self) {
-        if self.question.is_some() || self.asked.is_some_and(|at| !rebuild_due(at.elapsed())) {
+        if self.question.is_some() || self.asked.is_some_and(|at| !ask_due(at.elapsed(), self.failing)) {
             return;
         }
         self.asked = Some(Instant::now());
@@ -404,9 +418,28 @@ fn rebuild_due(since_last: Duration) -> bool {
     since_last >= MANAGER_REBUILD
 }
 
+/// Every try against a broken service holds a system thread for seconds, so it is asked far less often.
+fn ask_due(since_last: Duration, failing: bool) -> bool {
+    if failing { since_last >= FAILING_REBUILD } else { rebuild_due(since_last) }
+}
+
 /// A known Spotify process is cheap to check every poll; hunting for it walks every window.
 fn scan_due(pid: u32, now: Instant, next: Instant) -> bool {
     pid != 0 || now >= next
+}
+
+/// What the Spotify stand-in names: the last track its window showed, else just the app.
+fn shown_track(last: Option<&(String, String)>) -> (String, String) {
+    last.cloned().unwrap_or_else(|| ("Spotify".into(), "Press play to see the track".into()))
+}
+
+/// What the empty Now Playing panel says, as (heading, hint).
+pub fn empty_text(broken: bool) -> (&'static str, &'static str) {
+    if broken {
+        ("Windows media service is not responding", "Restart your PC to bring your players back")
+    } else {
+        ("Nothing playing", "Play music or video in any app or browser")
+    }
 }
 
 /// Id of the stand-in session used when Windows lists no media session but Spotify is running.
@@ -674,6 +707,26 @@ fn thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportControls
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_media_service_is_asked_less_often() {
+        assert!(super::ask_due(super::MANAGER_REBUILD, false));
+        assert!(!super::ask_due(super::MANAGER_REBUILD, true));
+        assert!(super::ask_due(super::FAILING_REBUILD, true));
+    }
+
+    #[test]
+    fn a_broken_media_service_is_not_reported_as_silence() {
+        assert_eq!(super::empty_text(false).0, "Nothing playing");
+        assert!(super::empty_text(true).0.contains("not responding"));
+    }
+
+    #[test]
+    fn a_paused_spotify_with_no_known_track_still_gets_a_card() {
+        assert_eq!(shown_track(None).0, "Spotify");
+        let last = ("Song".to_string(), "Artist".to_string());
+        assert_eq!(shown_track(Some(&last)), last);
+    }
 
     #[test]
     fn manager_is_rebuilt_at_most_every_few_seconds() {

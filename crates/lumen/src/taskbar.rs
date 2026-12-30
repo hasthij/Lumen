@@ -30,6 +30,7 @@ pub const WM_TASKBAR_EVENT: u32 = WM_APP + 30;
 pub const TAP_RETRY_TIMER: usize = 6;
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
+pub mod flyout;
 mod surfaces;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -162,12 +163,24 @@ impl Taskbar {
         situation()
     }
 
+    /// Has the app call `update` once more, half a second from now.
+    fn call_again(&self) {
+        let notify = NOTIFY.load(Ordering::SeqCst);
+        if notify != 0 {
+            unsafe {
+                SetTimer(HWND(notify as *mut _), TAP_RETRY_TIMER, 500, None);
+            }
+        }
+    }
+
     /// Re-evaluates what is on screen and sends the matching look to the helper.
     pub fn update(&mut self) {
         if self.failed {
             return;
         }
-        self.surfaces.refresh(&self.cfg);
+        if self.surfaces.refresh(&self.cfg) {
+            self.call_again();
+        }
         let s = self.current_situation();
         self.situation = Some(s);
         let look = self.look(s).clone();
@@ -179,12 +192,9 @@ impl Taskbar {
             // The helper's window appears a moment after it loads. Ask the app to try again.
             self.status = "Waiting for the taskbar helper".into();
             self.waiting += 1;
-            let notify = NOTIFY.load(Ordering::SeqCst);
-            if notify != 0 && self.waiting <= 40 {
-                unsafe {
-                    SetTimer(HWND(notify as *mut _), TAP_RETRY_TIMER, 500, None);
-                }
-            } else if self.waiting > 40 {
+            if self.waiting <= 40 {
+                self.call_again();
+            } else {
                 self.status = "The helper loaded in Explorer but isn't answering".into();
             }
             return;
@@ -362,6 +372,7 @@ pub fn restore_windows_look() {
         }
     }
     surfaces::restore();
+    flyout::off();
     set_accent(0, 0);
 }
 
@@ -382,7 +393,20 @@ pub fn restart_explorer() {
 }
 
 fn tap_window() -> Option<HWND> {
-    unsafe { FindWindowExW(HWND_MESSAGE, None, w!("LumenTapWnd"), None) }.ok().filter(|h| !h.is_invalid())
+    unsafe { FindWindowExW(HWND_MESSAGE, None, w!("LumenTapWnd7"), None) }.ok().filter(|h| !h.is_invalid())
+}
+
+/// A helper from an older Lumen stays in Explorer until Explorer restarts. It is told to let
+/// go of the taskbar, so the new one does not save the old one's colours as Windows' own.
+fn retire_old_helper() {
+    for class in [w!("LumenTapWnd"), w!("LumenTapWnd6")] {
+        let Ok(old) = (unsafe { FindWindowExW(HWND_MESSAGE, None, class, None) }) else { continue };
+        if !old.is_invalid() {
+            if let Err(e) = unsafe { PostMessageW(old, WM_TAP_RESTORE, WPARAM(0), LPARAM(0)) } {
+                crate::error!("could not reset the old taskbar helper: {e}");
+            }
+        }
+    }
 }
 
 /// Is TranslucentTB running? (Both styling the taskbar at once fight each other.)
@@ -428,8 +452,15 @@ fn helper_path() -> Result<PathBuf, String> {
 /// Gets the helper into Explorer the way TranslucentTB does: a temporary window hook on
 /// the taskbar's thread makes Windows load the DLL there, and the DLL connects XAML
 /// diagnostics from inside Explorer. The hook is removed once the helper reports back.
-fn inject(_pid: u32, _data: &str) -> Result<(), String> {
+fn inject(pid: u32, _data: &str) -> Result<(), String> {
     use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    // One load per Explorer: the DLL only reports ready the first time it is loaded there.
+    static LOADED_IN: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+    let mut loaded_in = LOADED_IN.lock().unwrap_or_else(|e| e.into_inner());
+    if *loaded_in == pid {
+        return Ok(());
+    }
+    retire_old_helper();
     let dll = helper_path()?;
     unsafe {
         let tray = FindWindowW(w!("Shell_TrayWnd"), None).map_err(|_| "taskbar not found".to_string())?;
@@ -451,6 +482,9 @@ fn inject(_pid: u32, _data: &str) -> Result<(), String> {
         })();
         let _ = FreeLibrary(module);
         let _ = windows::Win32::Foundation::CloseHandle(ready);
+        if result.is_ok() {
+            *loaded_in = pid;
+        }
         result
     }
 }

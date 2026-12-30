@@ -22,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::config::DockPin;
 use super::items::Win;
-use crate::launcher::icons::{load, Pixels};
+use crate::launcher::icon_helper::load;
+use crate::launcher::icons::Pixels;
 use crate::launcher::shell::{process_image, APPS_FOLDER};
 
 const EXPLORER_ID: &str = "Microsoft.Windows.Explorer";

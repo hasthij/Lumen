@@ -20,6 +20,7 @@ mod login;
 mod menu;
 mod overlay;
 mod panel;
+mod peek;
 mod previews;
 mod render;
 mod stack;
@@ -212,11 +213,33 @@ impl Motion {
     }
 }
 
+/// How often at most a Dock that goes to sleep gives back its drawing caches. Doing it after
+/// every movement would make the next one pay for filling them again.
+const TRIM_EVERY: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct Trim {
+    last: Option<Instant>,
+}
+
+impl Trim {
+    /// Called each time the Dock comes to rest. `None`: give the caches back now. `Some`: the
+    /// last time was too recent, so sleep no longer than this and ask again.
+    fn wait(&mut self, now: Instant) -> Option<Duration> {
+        let left = self.last.map(|at| TRIM_EVERY.saturating_sub(now.duration_since(at))).filter(|left| !left.is_zero());
+        if left.is_none() {
+            self.last = Some(now);
+        }
+        left
+    }
+}
+
 /// The Dock's loop: one pass per frame of the screen while something moves, asleep otherwise.
 fn turn(stage: &mut Stage) {
     let mut pace = Pace::default();
     let mut clock = FrameClock::new();
     let mut motion = Motion::default();
+    let mut trim = Trim::default();
     loop {
         window::pump();
         while let Some(e) = window::next() {
@@ -240,7 +263,11 @@ fn turn(stage: &mut Stage) {
         } else {
             clock.rest();
             pace.rest();
-            if !window::wait() {
+            let owed = trim.wait(start);
+            if owed.is_none() {
+                stage.trim();
+            }
+            if !window::wait(owed) {
                 return;
             }
             stage.wake();
@@ -362,6 +389,15 @@ pub fn stand_alone(cfg: crate::config::Config) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn caches_are_given_back_only_now_and_then() {
+        let start = Instant::now();
+        let mut trim = Trim::default();
+        assert_eq!(trim.wait(start), None);
+        assert_eq!(trim.wait(start + TRIM_EVERY / 4), Some(TRIM_EVERY * 3 / 4));
+        assert_eq!(trim.wait(start + TRIM_EVERY), None);
+    }
 
     #[test]
     fn pace_summary_finds_the_slow_frame() {

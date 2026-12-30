@@ -28,6 +28,8 @@ const SAME_CLICK: Duration = Duration::from_millis(400);
 /// Explorer needs a moment to build the arrow of a taskbar that was hidden; about a second the
 /// first time.
 const ARROW_WITHIN: Duration = Duration::from_millis(3000);
+/// How long the taskbar is given to slide in before its auto-hide is lifted instead.
+const SLIDES_WITHIN: Duration = Duration::from_millis(1200);
 /// How long a press is given to bring the flyout up before it is made again.
 const ANSWERS_WITHIN: Duration = Duration::from_millis(700);
 /// How long a taskbar stays shown, unseen, for Explorer to act on a press that closes.
@@ -91,7 +93,8 @@ unsafe fn press_arrow() -> Result<()> {
 /// Presses the arrow until the flyout answers, or once if it is open and only has to close. A
 /// taskbar the Dock has hidden is shown unseen, for as long as the returned guard lives.
 unsafe fn press_hidden_arrow(open: bool) -> Result<Option<system::Reveal>> {
-    let shown = system::Reveal::new();
+    let mut shown = system::Reveal::new();
+    let mut lifted = false;
     let start = Instant::now();
     loop {
         // A hidden taskbar still answers for a moment after it was last used, and does nothing:
@@ -104,6 +107,15 @@ unsafe fn press_hidden_arrow(open: bool) -> Result<Option<system::Reveal>> {
         };
         if start.elapsed() > ARROW_WITHIN {
             return Err(failure);
+        }
+        if let Some(shown) = shown.as_mut().filter(|_| !bar_is_up()) {
+            if start.elapsed() < SLIDES_WITHIN {
+                shown.focus();
+            } else if !lifted {
+                crate::warn!("the taskbar did not slide in; its auto-hide is lifted for the tray");
+                shown.lift();
+                lifted = true;
+            }
         }
         system::keep_unseen();
         std::thread::sleep(LOOK_EVERY);
@@ -137,8 +149,9 @@ unsafe fn flyout() -> Option<HWND> {
     FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None).ok().filter(|h| IsWindowVisible(*h).as_bool())
 }
 
-/// Waits for the flyout and keeps it at its place until it stays there by itself. The taskbar
-/// shown for the press goes away again once the flyout is up.
+/// Waits for the flyout and keeps it at its place until it stays there by itself. The unseen
+/// taskbar stays with the flyout, as hiding it closes the flyout; one that takes room from the
+/// desktop goes away as soon as the flyout is up.
 unsafe fn follow(place: impl Fn((i32, i32)) -> (i32, i32), shown: Option<system::Reveal>) {
     let start = Instant::now();
     let mut seen: Option<Instant> = None;
@@ -163,7 +176,7 @@ unsafe fn follow(place: impl Fn((i32, i32)) -> (i32, i32), shown: Option<system:
         system::keep_unseen();
         std::thread::sleep(LOOK_EVERY);
     }
-    drop(shown);
+    let _kept = shown.filter(|shown| !shown.takes_room());
     if seen.is_some() {
         while flyout().is_some() {
             system::keep_unseen();

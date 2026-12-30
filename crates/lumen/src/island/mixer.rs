@@ -1,17 +1,18 @@
 //! Volume mixer: master endpoint + per-app audio sessions, and per-monitor brightness
-//! (DDC/CI for external screens, WMI for laptop panels). All calls need COM on the calling thread.
+//! (DDC/CI for external screens, the display driver for laptop panels). All calls need COM on the calling thread.
 
 use std::sync::Mutex;
 
-use windows::core::{w, Interface, BSTR, GUID, HRESULT, HSTRING, PCWSTR, PWSTR, VARIANT};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, S_OK};
+use windows::core::{w, Interface, BSTR, GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, GENERIC_READ, GENERIC_WRITE, HWND, LPARAM, RECT, S_OK};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, MonitorFromWindow, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
-use windows::Win32::System::Com::{CoCreateInstance, CoSetProxyBlanket, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, STGM_READ};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
-use windows::Win32::System::Wmi::{IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE};
 
 /// One app in the mixer. `key` is the lowercase exe stem; all its sessions move together.
 #[derive(Clone, PartialEq)]
@@ -297,8 +298,8 @@ unsafe fn exe(pid: u32) -> Option<String> {
 
 // ---- brightness -------------------------------------------------------------------------
 
-/// Which monitor (by index) is driven through WMI, learned by `brightness_all`.
-static WMI_MON: Mutex<Option<usize>> = Mutex::new(None);
+/// Which monitor (by index) is the laptop panel, learned by `brightness_all`.
+static PANEL_MON: Mutex<Option<usize>> = Mutex::new(None);
 
 /// Monitors left to right.
 fn monitors() -> Vec<HMONITOR> {
@@ -339,69 +340,56 @@ unsafe fn ddc(h: HMONITOR, set: Option<f32>) -> Option<f32> {
     out
 }
 
-unsafe fn wmi() -> Option<IWbemServices> {
-    let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
-    let svc = loc.ConnectServer(&BSTR::from(r"ROOT\WMI"), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None).ok()?;
-    let _ = CoSetProxyBlanket(&svc, 10, 0, None, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE);
-    Some(svc)
+/// The charger's and the battery's level in a `DISPLAY_BRIGHTNESS` (ntddvdeo.h): which one is in
+/// use, then each in percent.
+fn panel_level([policy, ac, dc]: [u8; 3]) -> f32 {
+    const ON_BATTERY: u8 = 2;
+    f32::from(if policy == ON_BATTERY { dc } else { ac }.min(100)) / 100.0
 }
 
-unsafe fn wmi_first(svc: &IWbemServices, class: &str) -> Option<IWbemClassObject> {
-    let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
-    let en = svc.ExecQuery(&BSTR::from("WQL"), &BSTR::from(format!("SELECT * FROM {class}")), flags, None).ok()?;
-    let mut row = [None];
-    let mut n = 0u32;
-    let _ = en.Next(-1, &mut row, &mut n);
-    row[0].take()
-}
-
-/// Laptop panel via WMI: reads (and if `set`, writes) brightness 0..1.
-unsafe fn wmi_bri(set: Option<f32>) -> Option<f32> {
-    let svc = wmi()?;
-    if let Some(v) = set {
+/// Laptop panel: reads (and if `set`, writes) brightness 0..1. Asks the display driver itself:
+/// WMI says the same but loads several megabytes of libraries that never leave.
+unsafe fn panel(set: Option<f32>) -> Option<f32> {
+    const QUERY: u32 = 0x0023_0498; // IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS
+    const SET: u32 = 0x0023_049C; // IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS
+    let lcd = CreateFileW(w!(r"\\.\LCD"), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+    let mut now = [0u8; 3];
+    let mut got = 0u32;
+    let mut out = DeviceIoControl(lcd, QUERY, None, 0, Some(now.as_mut_ptr().cast()), now.len() as u32, Some(&mut got), None).ok().map(|()| panel_level(now));
+    if let (Some(_), Some(v)) = (out, set) {
         let v = v.clamp(0.0, 1.0);
-        let inst = wmi_first(&svc, "WmiMonitorBrightnessMethods")?;
-        let mut path = VARIANT::default();
-        inst.Get(w!("__PATH"), 0, &mut path, None, None).ok()?;
-        let path = BSTR::try_from(&path).ok()?;
-        let mut class: Option<IWbemClassObject> = None;
-        svc.GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None).ok()?;
-        let mut sig: Option<IWbemClassObject> = None;
-        class?.GetMethod(w!("WmiSetBrightness"), 0, &mut sig, std::ptr::null_mut()).ok()?;
-        let args = sig?.SpawnInstance(0).ok()?;
-        args.Put(w!("Timeout"), 0, &VARIANT::from(0i32), 0).ok()?;
-        args.Put(w!("Brightness"), 0, &VARIANT::from((v * 100.0).round() as u8), 0).ok()?;
-        svc.ExecMethod(&path, &BSTR::from("WmiSetBrightness"), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None).ok()?;
-        return Some(v);
+        let percent = (v * 100.0).round() as u8;
+        let wanted = [now[0], percent, percent];
+        out = DeviceIoControl(lcd, SET, Some(wanted.as_ptr().cast()), wanted.len() as u32, None, 0, Some(&mut got), None).ok().map(|()| v);
     }
-    let obj = wmi_first(&svc, "WmiMonitorBrightness")?;
-    let mut v = VARIANT::default();
-    obj.Get(w!("CurrentBrightness"), 0, &mut v, None, None).ok()?;
-    Some(i32::try_from(&v).ok()? as f32 / 100.0)
+    if let Err(e) = CloseHandle(lcd) {
+        crate::warn!("the laptop panel was not closed: {e}");
+    }
+    out
 }
 
 /// Brightness of every monitor, left to right; None where it can't be controlled.
-/// The first monitor without DDC/CI is assumed to be the laptop panel and tried via WMI.
+/// The first monitor without DDC/CI is assumed to be the laptop panel.
 pub fn brightness_all() -> Vec<Option<f32>> {
-    let mut wmi_mon = None;
+    let mut panel_mon = None;
     let out = monitors()
         .into_iter()
         .enumerate()
         .map(|(i, h)| unsafe {
             ddc(h, None).or_else(|| {
-                if wmi_mon.is_some() {
+                if panel_mon.is_some() {
                     return None;
                 }
-                let r = wmi_bri(None);
+                let r = panel(None);
                 if r.is_some() {
-                    wmi_mon = Some(i);
+                    panel_mon = Some(i);
                 }
                 r
             })
         })
         .collect();
-    if let Ok(mut m) = WMI_MON.lock() {
-        *m = wmi_mon;
+    if let Ok(mut m) = PANEL_MON.lock() {
+        *m = panel_mon;
     }
     out
 }
@@ -410,14 +398,14 @@ pub fn brightness_all() -> Vec<Option<f32>> {
 pub fn brightness(i: usize, v: Option<f32>) -> Option<f32> {
     let h = *monitors().get(i)?;
     unsafe {
-        if WMI_MON.lock().ok().and_then(|m| *m) == Some(i) {
-            return wmi_bri(v);
+        if PANEL_MON.lock().ok().and_then(|m| *m) == Some(i) {
+            return panel(v);
         }
         ddc(h, v).or_else(|| {
             // Not probed yet (e.g. wheel HUD before the Sound tab was opened).
-            let mut m = WMI_MON.lock().ok()?;
+            let mut m = PANEL_MON.lock().ok()?;
             if m.is_none() {
-                let r = wmi_bri(v);
+                let r = panel(v);
                 if r.is_some() {
                     *m = Some(i);
                 }
@@ -430,6 +418,21 @@ pub fn brightness(i: usize, v: Option<f32>) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "needs a laptop panel"]
+    fn the_laptop_panel_answers() {
+        let level = unsafe { super::panel(None) };
+        println!("panel {level:?}");
+        assert!(level.is_some_and(|l| (0.0..=1.0).contains(&l)));
+    }
+
+    #[test]
+    fn the_panel_level_follows_the_power_source() {
+        assert_eq!(super::panel_level([1, 40, 70]), 0.4);
+        assert_eq!(super::panel_level([2, 40, 70]), 0.7);
+        assert_eq!(super::panel_level([1, 255, 0]), 1.0);
+    }
+
     use super::*;
 
     #[test]

@@ -3,6 +3,8 @@
 //! One layered window drawn in software, redrawn only when what it shows changes, so it costs
 //! nothing while idle. It hides while anything is fullscreen.
 
+mod appmenu;
+mod backdrop;
 mod bar;
 pub(crate) mod dropdown;
 mod hide;
@@ -11,11 +13,12 @@ mod open;
 mod privacy;
 mod status;
 
+pub(crate) use backdrop::{behind, patch};
 use dropdown::Key;
 
 use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_LBUTTON, VK_LWIN, VK_MENU, VK_N, VK_S, VK_Z};
@@ -24,12 +27,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use std::time::Instant;
 
-use crate::config::TopBarConfig;
+use crate::config::{IslandConfig, TopBarConfig};
 use crate::gfx::{Fonts, LayeredSurface};
+use crate::rainmeter::skin::Item;
 use crate::look::Look;
 use crate::vsync::FrameClock;
 use crate::launcher::item::{Action, SystemCommand};
-pub(crate) use bar::HEIGHT;
 use bar::{Span, State, Zone};
 use dropdown::{Dropdown, Place, Side};
 use menus::{Act, Context, Menu};
@@ -40,6 +43,7 @@ const WM_APPBAR: u32 = WM_APP + 1;
 const WM_MOUSE_LEFT: u32 = 0x02A3;
 const TIMER: usize = 1;
 const TIMER_HIDE: usize = 2;
+const TIMER_GLASS: usize = 3;
 /// The next frame of a slide is due; posted by the one before it.
 const WM_SLIDE: u32 = WM_APP + 3;
 /// How often the status icons and the clock are looked at.
@@ -80,6 +84,8 @@ pub struct TopBar {
     /// The window the app name stands for.
     front: HWND,
     spans: Vec<Span>,
+    /// The menu opened last, for going on into its submenus.
+    last_menu: Option<Menu>,
     hover: Option<Zone>,
     dropdown: Dropdown,
     /// Monitor, scale and top left of the bar, in pixels.
@@ -91,6 +97,12 @@ pub struct TopBar {
     hidden: bool,
     mode: Mode,
     look: Look,
+    /// Blur radius and saturation of the glass, the island's own so the two are one material.
+    material: (u32, u32),
+    /// Whether there is a picture of what is behind the bar to draw its glass from.
+    glazed: bool,
+    /// When that picture has to be taken again.
+    watched: backdrop::Watch,
     reveal: Reveal,
     /// Whether the bar is meant to be on screen, and how far out of it it is (0 to 1).
     shown: bool,
@@ -105,11 +117,11 @@ impl TopBar {
         let surface = LayeredSurface::new()?;
         let fonts = Fonts::new()?;
         let hwnd = unsafe { create_window()? };
-        let mut bar = Self { hwnd, surface, fonts, state: State::default(), speaker: status::Speaker::default(), front: HWND::default(), spans: Vec::new(), hover: None, dropdown: Dropdown::create()?, mon: RECT::default(), scale: 1.0, pos: POINT::default(), registered: false, hidden: true, mode: Mode::parse(autohide), look: Look::default(), reveal: Reveal::default(), shown: true, out: 0.0, sliding: None, clock: FrameClock::new() };
+        let mut bar = Self { hwnd, surface, fonts, state: State::default(), speaker: status::Speaker::default(), front: HWND::default(), spans: Vec::new(), last_menu: None, hover: None, dropdown: Dropdown::create()?, mon: RECT::default(), scale: 1.0, pos: POINT::default(), registered: false, hidden: true, mode: Mode::parse(autohide), look: Look::default(), material: (0, 100), glazed: false, watched: backdrop::Watch::default(), reveal: Reveal::default(), shown: true, out: 0.0, sliding: None, clock: FrameClock::new() };
         bar.foreground_changed();
         bar.place();
         unsafe {
-            if SetTimer(hwnd, TIMER, TICK_MS, None) == 0 {
+            if SetTimer(hwnd, TIMER, TICK_MS, None) == 0 || SetTimer(hwnd, TIMER_GLASS, backdrop::LOOK_MS, None) == 0 {
                 return Err(windows::core::Error::from_win32());
             }
         }
@@ -119,14 +131,60 @@ impl TopBar {
     }
 
     /// Colours, glass and which parts are shown.
-    pub fn set_look(&mut self, cfg: &TopBarConfig) {
+    pub fn set_look(&mut self, cfg: &TopBarConfig, island: &IslandConfig) {
         self.look = Look::new(&cfg.tint, cfg.opacity, cfg.blur);
         self.dropdown.look = self.look;
-        self.state.off = bar::Off { menus: !cfg.menus, search: !cfg.search, battery_percent: !cfg.battery_percent };
-        let glass = self.look.blur && !self.state.solid;
-        const BLUR_BEHIND: u32 = 3;
-        crate::taskbar::accent(self.hwnd, if glass { BLUR_BEHIND } else { 0 }, 0);
+        self.state.off = bar::Off::new(cfg);
+        self.material = (backdrop::radius(island.blur), island.saturation);
+        self.shoot();
         self.render();
+    }
+
+    /// Takes the picture the glass is made of; true if it is not the one already there. The bar
+    /// must not be in it, so one on screen is left out of captures for the moment it takes, which
+    /// cannot be seen on the screen itself.
+    fn shoot(&mut self) -> bool {
+        let glass = self.look.blur && !self.state.solid && self.look.alpha < 1.0;
+        let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        let picture = glass.then(|| {
+            if visible {
+                self.in_captures(false);
+                if let Err(e) = unsafe { DwmFlush() } {
+                    crate::warn!("top bar glass may include the bar itself: {e}");
+                }
+            }
+            let size = ((self.mon.right - self.mon.left) as u32, self.height() as u32);
+            let (blur, sat) = self.material;
+            let picture = crate::macnotif::capture_backdrop((self.pos.x, self.pos.y, size.0, size.1, blur, sat), self.scale);
+            if visible {
+                self.in_captures(true);
+            }
+            picture
+        });
+        let picture = picture.flatten();
+        self.watched.taken();
+        self.glazed = picture.is_some();
+        let changed = backdrop::keep(self.hwnd, self.height(), picture.as_ref());
+        self.surface.set_backdrop(picture);
+        changed
+    }
+
+    fn in_captures(&self, on: bool) {
+        if let Err(e) = unsafe { SetWindowDisplayAffinity(self.hwnd, if on { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE }) } {
+            crate::warn!("top bar glass may include the bar itself: {e}");
+        }
+    }
+
+    /// Takes the picture again when what is behind a bar at rest has changed.
+    fn refresh_glass(&mut self) {
+        let resting = !self.hidden && self.shown && self.sliding.is_none() && self.dropdown.menu().is_none();
+        if !resting || !self.glazed {
+            return;
+        }
+        let strip = RECT { bottom: self.mon.top + self.height(), ..self.mon };
+        if self.watched.due(backdrop::under(strip)) && self.shoot() {
+            self.render();
+        }
     }
 
     pub fn set_mode(&mut self, autohide: &str) {
@@ -162,6 +220,10 @@ impl TopBar {
         };
         if shown != self.shown {
             self.shown = shown;
+            if shown && !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                self.shoot();
+                self.render();
+            }
             // A slide already on its way turns round; its next frame is already due.
             let turning = self.sliding.replace((self.out, Instant::now())).is_some();
             if !turning && !self.next_frame() {
@@ -280,6 +342,7 @@ impl TopBar {
 
     fn replace(&mut self) {
         self.place();
+        self.shoot();
         self.render();
     }
 
@@ -290,9 +353,11 @@ impl TopBar {
         let window = unsafe { GetForegroundWindow() };
         let name = if desktop { "Desktop".into() } else { status::app_name(window) };
         self.front = if desktop { HWND::default() } else { window };
-        if name != self.state.app {
+        let native = appmenu::titles(self.front);
+        if name != self.state.app || native != self.state.native {
             self.dropdown.close();
             self.state.app = name;
+            self.state.native = native;
             self.render();
         }
     }
@@ -308,10 +373,13 @@ impl TopBar {
             }
             return;
         }
-        let next = State { app: self.state.app.clone(), off: self.state.off, ..status::sample(&mut self.speaker) };
+        let next = State { app: self.state.app.clone(), off: self.state.off, native: appmenu::titles(self.front), ..status::sample(&mut self.speaker) };
         let changed = next != self.state;
         self.state = next;
         let was_hidden = std::mem::take(&mut self.hidden);
+        if was_hidden && self.shown {
+            self.shoot();
+        }
         if changed || was_hidden {
             self.render();
         }
@@ -333,6 +401,14 @@ impl TopBar {
         };
         let (mut scene, spans) = bar::layout(&self.state, width, lit, &mut |t, s| fonts.measure(t, s));
         Look::paint(&mut scene, bar::BACKGROUND, self.look.background(self.state.solid));
+        // Added after the recolouring, which would turn the white dark on a light bar. It goes
+        // just above the background, under the words.
+        let glass = self.look.glass(width, bar::HEIGHT, self.state.solid);
+        let above_background = 1.min(scene.items.len());
+        scene.items.splice(above_background..above_background, glass);
+        if self.glazed {
+            scene.items.insert(0, Item::Glass { x: 0.0, y: 0.0, w: width, h: bar::HEIGHT, radius: 0.0, alpha: 1.0 });
+        }
         self.spans = spans;
         let at = self.at();
         if let Err(e) = self.surface.present(self.hwnd, &mut self.fonts, &scene, self.scale, at, 255) {
@@ -385,11 +461,27 @@ impl TopBar {
     }
 
     fn open(&mut self, menu: Menu, anchor: RECT) {
-        let lines = menus::lines(menu, &self.context());
+        let lines = match menu {
+            Menu::Native(position) => appmenu::lines(self.front, position),
+            _ => menus::lines(menu, &self.context()),
+        };
+        self.show_menu(menu, anchor, lines);
+    }
+
+    fn show_menu(&mut self, menu: Menu, anchor: RECT, lines: Vec<menus::Line>) {
         let bar = RECT { left: self.mon.left, top: anchor.top, right: self.mon.right, bottom: anchor.bottom };
         let place = Place { owner: self.hwnd, anchor, side: Side::Below, keep: bar, screen: self.mon, scale: self.scale };
         self.dropdown.show(&mut self.fonts, menu, lines, place);
+        self.last_menu = Some(menu);
         self.render();
+    }
+
+    /// Fills the panel again where it was, after a submenu line closed it.
+    fn reopen(&mut self, lines: impl FnOnce(HWND, u8) -> Vec<menus::Line>) {
+        let Some(Menu::Native(title)) = self.last_menu else { return };
+        let Some(anchor) = self.screen_rect(Zone::Menu(title)) else { return };
+        let lines = lines(self.front, title);
+        self.show_menu(Menu::Native(title), anchor, lines);
     }
 
     fn close_menu(&mut self) {
@@ -450,6 +542,15 @@ impl TopBar {
             Act::Open(target) => open_target(target),
             Act::Power(cmd) => return Some(Out::Power(cmd)),
             Act::App(out) => return Some(out),
+            Act::Command(id) => {
+                if let Err(e) = unsafe { PostMessageW(self.front, WM_COMMAND, WPARAM(id as usize), LPARAM(0)) } {
+                    crate::warn!("the app could not be given its menu command: {e}");
+                }
+            }
+            Act::Submenu(menu, position) => self.reopen(|front, back| appmenu::submenu(front, menu, position, back)),
+            Act::Title(position) => {
+                self.open_zone(Zone::Menu(position));
+            }
         }
         None
     }
@@ -477,6 +578,7 @@ impl TopBar {
         match msg {
             WM_TIMER => match wp.0 {
                 TIMER_HIDE => self.look(),
+                TIMER_GLASS => self.refresh_glass(),
                 _ => self.tick(),
             },
             WM_SLIDE => self.slide(),
@@ -485,6 +587,8 @@ impl TopBar {
                 self.replace();
             }
             WM_APPBAR if wp.0 as u32 == ABN_POSCHANGED => self.replace(),
+            // The wallpaper or the colour scheme may be another one now.
+            WM_SETTINGCHANGE => self.watched.forget(),
             WM_MOUSEMOVE => {
                 track_leave(self.hwnd);
                 let zone = self.zone_under(lp);
@@ -560,6 +664,7 @@ fn menu_of(zone: Zone) -> Option<Menu> {
         Zone::View => Menu::View,
         Zone::Window => Menu::Window,
         Zone::Help => Menu::Help,
+        Zone::Menu(position) => Menu::Native(position),
         _ => return None,
     })
 }
@@ -640,7 +745,7 @@ pub fn snapshot(cfg: &TopBarConfig, app: &str) -> Result<(u32, u32, Vec<u8>)> {
     let rect = monitor_rect(mon);
     let mut surface = LayeredSurface::new()?;
     let mut fonts = Fonts::new()?;
-    let off = bar::Off { menus: !cfg.menus, search: !cfg.search, battery_percent: !cfg.battery_percent };
+    let off = bar::Off::new(cfg);
     let state = State { app: app.into(), off, ..status::sample(&mut status::Speaker::default()) };
     let (mut scene, _) = bar::layout(&state, (rect.right - rect.left) as f32 / scale, None, &mut |t, s| fonts.measure(t, s));
     Look::paint(&mut scene, bar::BACKGROUND, cfg.look().background(state.solid));
@@ -720,7 +825,7 @@ pub fn stand_alone(cfg: &TopBarConfig) {
         Ok(bar) => bar,
         Err(e) => return crate::error!("top bar could not start: {e}"),
     };
-    bar.set_look(cfg);
+    bar.set_look(cfg, &IslandConfig::default());
     let thread = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
         // An error ends the input just as its end does.

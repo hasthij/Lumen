@@ -21,9 +21,10 @@ const DARK_INK: [f32; 3] = [0.09, 0.09, 0.11];
 const TINT_SHOWS: f32 = 0.35;
 
 /// A ready-made style: id, name, tint, opacity in percent, glass blur.
-pub const STYLES: [(&str, &str, &str, u32, bool); 4] = [
+pub const STYLES: [(&str, &str, &str, u32, bool); 5] = [
     ("dark", "Dark", DARK_TINT, 75, true),
     ("light", "Light", "#ECEEF2", 78, true),
+    ("glass", "Frosted", DARK_TINT, 42, true),
     ("clear", "Clear glass", DARK_TINT, 18, true),
     ("solid", "Solid", DARK_TINT, 100, false),
 ];
@@ -103,6 +104,17 @@ impl Look {
         [r, g, b, if solid { 1.0 } else { self.alpha }]
     }
 
+    /// The light a pane of glass catches: a bright lower edge. Nothing on a panel that lets
+    /// nothing through.
+    pub fn glass(self, width: f32, height: f32, solid: bool) -> Vec<Item> {
+        const EDGE: f32 = 0.08;
+        const EDGE_HEIGHT: f32 = 1.0;
+        if solid || !self.blur || self.alpha >= 1.0 {
+            return Vec::new();
+        }
+        vec![Item::Rect { x: 0.0, y: height - EDGE_HEIGHT, w: width, h: EDGE_HEIGHT, radius: 0.0, fill: [1.0, 1.0, 1.0, EDGE], stroke: [0.0; 4], stroke_width: 0.0 }]
+    }
+
     /// Recolours a scene drawn in the dark style: `panel` becomes `to`, and on a light panel the
     /// near-white ink and the white washes turn dark.
     pub fn paint(scene: &mut Scene, panel: Rgba, to: Rgba) {
@@ -132,6 +144,14 @@ impl Look {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_see_through_blurred_panel_catches_light() {
+        assert_eq!(Look::new(DARK_TINT, 42, true).glass(800.0, 26.0, false).len(), 1);
+        assert!(Look::new(DARK_TINT, 42, true).glass(800.0, 26.0, true).is_empty());
+        assert!(Look::new(DARK_TINT, 100, true).glass(800.0, 26.0, false).is_empty());
+        assert!(Look::new(DARK_TINT, 42, false).glass(800.0, 26.0, false).is_empty());
+    }
 
     fn rect(fill: Rgba) -> Item {
         Item::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, radius: 0.0, fill, stroke: [0.0; 4], stroke_width: 0.0 }

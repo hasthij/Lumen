@@ -8,6 +8,7 @@ pub mod apps;
 pub mod editor;
 pub mod fuzzy;
 pub mod history;
+pub mod icon_helper;
 pub mod icons;
 pub mod item;
 pub mod plugins;
@@ -81,9 +82,24 @@ pub struct Launcher {
     high_surrogate: Option<u16>,
 }
 
+/// The most tint the glass keeps: any more and nothing shows through.
+const GLASS_TINT: f32 = 0.55;
+
+/// The appearance the launcher is drawn with. Glass is Windows' own acrylic, which the
+/// compositor blurs, so it costs Lumen nothing per frame.
+fn appearance(cfg: &LauncherConfig, look: &Appearance) -> Appearance {
+    let mut look = look.clone();
+    if cfg.glass {
+        look.backdrop = "acrylic".into();
+        look.strength = look.strength.min(GLASS_TINT);
+    }
+    look
+}
+
 impl Launcher {
     pub fn create(cfg: &LauncherConfig, look: &Appearance) -> Result<Self> {
         let hwnd = unsafe { create_window()? };
+        let look = &appearance(cfg, look);
         let backdrop = crate::theme::apply_backdrop(hwnd, look, true);
         Ok(Self {
             hwnd,
@@ -121,6 +137,7 @@ impl Launcher {
         self.cfg = cfg.clone();
         self.scale = self.dpi * self.cfg.scale;
         self.resize();
+        let look = &appearance(cfg, look);
         self.theme = crate::theme::resolve(look);
         self.backdrop = crate::theme::apply_backdrop(self.hwnd, look, true);
         self.redraw();
@@ -892,4 +909,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+
+    #[test]
+    fn glass_thins_a_solid_look_and_off_leaves_it_alone() {
+        let solid = Appearance { theme: "black".into(), tint: "#000000".into(), strength: 1.0, backdrop: "solid".into() };
+        let mut cfg = LauncherConfig::default();
+        let plain = appearance(&cfg, &solid);
+        assert_eq!((plain.backdrop.as_str(), plain.strength), ("solid", 1.0));
+        cfg.glass = true;
+        let glass = appearance(&cfg, &solid);
+        assert_eq!((glass.backdrop.as_str(), glass.strength), ("acrylic", GLASS_TINT));
+        assert!(!crate::theme::resolve(&glass).solid);
+    }
 }

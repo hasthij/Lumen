@@ -48,6 +48,13 @@ fn switch<'a>(c: &'a mut TopBarConfig, id: &str) -> Option<&'a mut bool> {
         "menus" => &mut c.menus,
         "search" => &mut c.search,
         "percent" => &mut c.battery_percent,
+        "snap" => &mut c.snap,
+        "tray" => &mut c.tray,
+        "battery" => &mut c.battery,
+        "volume" => &mut c.volume,
+        "wifi" => &mut c.wifi,
+        "controls" => &mut c.controls,
+        "clock" => &mut c.clock,
         _ => return None,
     })
 }
@@ -108,9 +115,16 @@ impl Settings {
         let now = self.cfg.topbar.autohide.clone();
         y = self.choice_card(y, "Hide the top bar", "It comes back when the mouse touches the top edge", &hiding, &now, |v| Hit::TopBarChoice("autohide", v));
         y = self.section("Show", y + 8.0);
-        y = self.top_switch(y, "Menus", "File, Edit, View and Window beside the app's name", "menus");
+        y = self.top_switch(y, "Menus", "The app's own menus where it has them, else File, Edit and View", "menus");
         y = self.top_switch(y, "Search", "The magnifier on the right", "search");
-        self.top_switch(y, "Battery percentage", "The number beside the battery", "percent")
+        y = self.top_switch(y, "Window layouts", "Snaps the window in front", "snap");
+        y = self.top_switch(y, "Tray arrow", "Opens the notification area icons", "tray");
+        y = self.top_switch(y, "Battery", "Shown on computers that have one", "battery");
+        y = self.top_switch(y, "Battery percentage", "The number beside the battery", "percent");
+        y = self.top_switch(y, "Volume", "The speaker", "volume");
+        y = self.top_switch(y, "Wi-Fi", "Whether there is a connection", "wifi");
+        y = self.top_switch(y, "Quick settings", "The two switches", "controls");
+        self.top_switch(y, "Clock", "Date and time", "clock")
     }
 
     fn top_look(&mut self, mut y: f32) -> f32 {
@@ -118,7 +132,7 @@ impl Settings {
         y = self.style_card(y, look::style_of(&c.tint, c.opacity, c.blur), |v| Hit::TopBarChoice("style", v));
         y = self.colour_card(y, &c.tint);
         y = self.top_switch(y, "Glass blur", "Blurs what is behind the bar", "blur");
-        y = self.slider_card(y, "Tint amount", "Lower is more transparent", Slider::Top(TopSlider::Opacity));
+        y = self.slider_card(y, "Opacity", "Lower is more transparent", Slider::Top(TopSlider::Opacity));
         y = self.slider_card(y, "Tint hue", "Colour of the bar and its menus", Slider::Top(TopSlider::Hue));
         self.slider_card(y, "Tint brightness", "Text turns dark on a bright bar", Slider::Top(TopSlider::Light))
     }

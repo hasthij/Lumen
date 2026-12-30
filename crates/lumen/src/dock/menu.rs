@@ -41,11 +41,11 @@ enum Command {
 }
 
 fn item(text: impl Into<String>, command: Command) -> Line<Command> {
-    Line::Item { label: text.into(), hint: "", act: Some(command) }
+    Line::Item { label: text.into(), hint: "".into(), act: Some(command) }
 }
 
 fn choice(text: impl Into<String>, checked: bool, command: Command) -> Line<Command> {
-    Line::Item { label: text.into(), hint: if checked { "✓" } else { "" }, act: Some(command) }
+    Line::Item { label: text.into(), hint: if checked { "✓" } else { "" }.into(), act: Some(command) }
 }
 
 /// The menu of an item, or of the Dock itself where there is none. `more` is the Option key of
@@ -53,7 +53,7 @@ fn choice(text: impl Into<String>, checked: bool, command: Command) -> Line<Comm
 fn lines(entry: Option<&Entry>, more: bool) -> Vec<Line<Command>> {
     match entry.map(|e| (e.kind, e)) {
         Some((Kind::App | Kind::Window, e)) => app_lines(e, more),
-        Some((Kind::File, _)) => vec![item("Open", Command::Open), item("Show in Folder", Command::ShowInFolder), item("Remove from Dock", Command::Remove)],
+        Some((Kind::File | Kind::Downloads, _)) => vec![item("Open", Command::Open), item("Show in Folder", Command::ShowInFolder), item("Remove from Dock", Command::Remove)],
         Some((Kind::Bin, _)) => vec![item("Open", Command::Open), item("Empty Recycle Bin…", Command::EmptyBin)],
         _ => vec![item("Dock Settings…", Command::Settings), Line::Separator, item("Quit Dock", Command::QuitDock), item("Quit Lumen", Command::QuitLumen)],
     }
@@ -135,6 +135,7 @@ impl Stage {
 
     fn menu_at(&mut self, key: &str, lines: Vec<Line<Command>>, submenu: Option<Submenu<Command>>) -> Option<Command> {
         self.menu_open = true;
+        self.peek_close();
         // Takes the name away; nothing is drawn while the menu is open.
         self.frame();
         let at = At { icon: self.place_of(key), edge: self.geo.edge, screen: self.geo.mon, scale: self.geo.scale };
@@ -151,7 +152,7 @@ impl Stage {
         if folder.starts_with(r"\\") || !path.is_dir() {
             return false;
         }
-        let files = match stack::newest(path) {
+        let files = match stack::newest(path, self.cfg.stack_files as usize) {
             Ok(f) => f,
             Err(e) => {
                 crate::warn!("{folder} could not be listed: {e}");
@@ -159,6 +160,7 @@ impl Stage {
             }
         };
         self.menu_open = true;
+        self.peek_close();
         self.frame();
         let at = At { icon: self.place_of(key), edge: self.geo.edge, screen: self.geo.mon, scale: self.geo.scale };
         let chosen = fan::show(&at, folder, &files);
@@ -200,6 +202,10 @@ impl Stage {
                     crate::warn!("open at login could not be changed for {}: {err}", e.app.name);
                 }
             }
+            Command::Remove if e.kind == Kind::Downloads => {
+                self.cfg.downloads = false;
+                self.config_changed();
+            }
             Command::Remove => {
                 if let Some(i) = e.pin {
                     // The settings may have changed while the menu was open.
@@ -212,7 +218,7 @@ impl Stage {
                 }
             }
             Command::ShowInFolder => {
-                let path = if e.kind == Kind::File { e.app.target } else { e.app.exe };
+                let path = if matches!(e.kind, Kind::File | Kind::Downloads) { e.app.target } else { e.app.exe };
                 shell::run(&Action::ShowInFolder(path), HWND::default());
             }
             Command::ShowWindows => show_windows(&e.windows),

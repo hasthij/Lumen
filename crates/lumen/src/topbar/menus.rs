@@ -1,5 +1,7 @@
 //! What each of the top bar's menus offers. Pure, so it can be tested without a window.
 
+use std::borrow::Cow;
+
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_0, VK_A, VK_C, VK_CONTROL, VK_DELETE, VK_F, VK_F1, VK_F11, VK_F5, VK_H, VK_HOME, VK_LEFT, VK_LWIN, VK_N, VK_O, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_P, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_TAB, VK_V, VK_W, VK_X, VK_Y, VK_Z};
 
 
@@ -18,6 +20,8 @@ pub enum Menu {
     View,
     Window,
     Help,
+    /// A menu of the app's own, by its place in the app's menu bar.
+    Native(u8),
     /// The bar's own right-click menu.
     Bar,
 }
@@ -41,12 +45,18 @@ pub enum Act {
     Open(&'static str),
     Power(SystemCommand),
     App(Out),
+    /// A command from the app's own menu.
+    Command(u32),
+    /// Opens a submenu of the app's menu: its handle and place in the menu holding it.
+    Submenu(isize, u8),
+    /// Back to the app menu under the title at this place.
+    Title(u8),
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Line<A = Act> {
     /// `act` is `None` for a line that cannot be used right now.
-    Item { label: String, hint: &'static str, act: Option<A> },
+    Item { label: String, hint: Cow<'static, str>, act: Option<A> },
     Separator,
 }
 
@@ -88,7 +98,7 @@ fn window_list(ctx: &Context) -> Vec<Line> {
 }
 
 fn item(label: impl Into<String>, hint: &'static str, act: Act) -> Line {
-    Line::Item { label: label.into(), hint, act: Some(act) }
+    Line::Item { label: label.into(), hint: hint.into(), act: Some(act) }
 }
 
 fn keys(label: &str, hint: &'static str, keys: &'static [VIRTUAL_KEY]) -> Line {
@@ -97,7 +107,7 @@ fn keys(label: &str, hint: &'static str, keys: &'static [VIRTUAL_KEY]) -> Line {
 
 /// A line about the window in front; greyed out when there is none.
 fn window_item(ctx: &Context, label: impl Into<String>, hint: &'static str, act: Act) -> Line {
-    Line::Item { label: label.into(), hint, act: ctx.window.then_some(act) }
+    Line::Item { label: label.into(), hint: hint.into(), act: ctx.window.then_some(act) }
 }
 
 pub fn lines(menu: Menu, ctx: &Context) -> Vec<Line> {
@@ -187,6 +197,8 @@ pub fn lines(menu: Menu, ctx: &Context) -> Vec<Line> {
             item(format!("{} Help", ctx.app), "F1", Act::Keys(&[VK_F1])),
             item("Windows Help", "", Act::Open("ms-contact-support:")),
         ],
+        // Read from the app itself; see `appmenu`.
+        Menu::Native(_) => Vec::new(),
         Menu::Bar => {
             vec![
                 item("Top Bar Settings…", "", Act::App(Out::Settings)),

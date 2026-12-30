@@ -69,10 +69,6 @@ pub fn is_minimized(id: isize) -> bool {
     unsafe { IsIconic(hwnd(id)).as_bool() }
 }
 
-pub fn is_visible(id: isize) -> bool {
-    unsafe { IsWindowVisible(hwnd(id)).as_bool() }
-}
-
 pub fn in_front(id: isize) -> bool {
     unsafe { GetForegroundWindow() == hwnd(id) }
 }

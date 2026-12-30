@@ -1,6 +1,6 @@
 //! What is in the Dock, from the settings and the open windows. No Windows calls in here.
 
-use super::config::{DockConfig, DockPin};
+use super::config::{downloads_folder, DockConfig, DockPin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -9,6 +9,8 @@ pub enum Kind {
     App,
     Separator,
     File,
+    /// The built-in Downloads folder.
+    Downloads,
     /// A minimized window with its own tile.
     Window,
     Tray,
@@ -147,6 +149,10 @@ pub fn build(cfg: &DockConfig, windows: &[Win], recents: &[DockPin]) -> Vec<Entr
         let app = DockPin { target: path.clone(), ..Default::default() };
         side.push(Entry { app, pin: Some(i), ..Entry::new(Kind::File, format!("file:{}", path.to_lowercase()), file_name(path)) });
     }
+    if cfg.downloads {
+        let app = DockPin { target: downloads_folder().unwrap_or_default(), ..Default::default() };
+        side.push(Entry { app, ..Entry::new(Kind::Downloads, "downloads", "Downloads") });
+    }
     if !cfg.minimize_into_icon {
         for w in windows.iter().filter(|w| w.minimized) {
             side.push(Entry { app: w.app.clone(), windows: vec![w.clone()], ..Entry::new(Kind::Window, format!("window:{}", w.hwnd), &w.title) });
@@ -222,10 +228,10 @@ mod tests {
     #[test]
     fn built_in_icons_can_each_be_turned_off() {
         let all = build(&cfg(vec![app("a", "")]), &[], &[]);
-        assert_eq!(keys(&all), [Kind::Start, Kind::Search, Kind::App, Kind::Separator, Kind::Tray, Kind::Bin, Kind::Clock]);
-        let c = DockConfig { start: false, tray: false, recycle_bin: false, ..cfg(vec![]) };
+        assert_eq!(keys(&all), [Kind::Start, Kind::Search, Kind::App, Kind::Separator, Kind::Downloads, Kind::Tray, Kind::Bin, Kind::Clock]);
+        let c = DockConfig { start: false, tray: false, recycle_bin: false, downloads: false, ..cfg(vec![]) };
         assert_eq!(keys(&build(&c, &[], &[])), [Kind::Search, Kind::Separator, Kind::Clock]);
-        let c = DockConfig { start: false, search: false, clock: false, ..cfg(vec![]) };
+        let c = DockConfig { start: false, search: false, clock: false, downloads: false, ..cfg(vec![]) };
         assert_eq!(keys(&build(&c, &[], &[])), [Kind::Tray, Kind::Bin], "no separator with nothing before it");
     }
 

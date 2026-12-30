@@ -334,6 +334,48 @@ unsafe fn string_at(s: &IDWriteLocalizedStrings, i: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// App icons kept after their surface is released. Fetching one again means starting the icon
+/// helper process, which stalls the thread that draws.
+const ICON_CACHE_MAX: usize = 12;
+const ICON_PX: i32 = 96;
+
+type IconCache = std::collections::VecDeque<(String, std::rc::Rc<crate::launcher::icons::Pixels>)>;
+
+/// The cached icon of `app`, or the one `load` returns, which is then kept. The oldest one
+/// makes room.
+fn cached_icon(
+    cache: &mut IconCache,
+    app: &str,
+    load: impl FnOnce() -> Option<crate::launcher::icons::Pixels>,
+) -> Option<std::rc::Rc<crate::launcher::icons::Pixels>> {
+    if let Some((_, pixels)) = cache.iter().find(|(name, _)| name == app) {
+        return Some(pixels.clone());
+    }
+    let pixels = std::rc::Rc::new(load()?);
+    if cache.len() >= ICON_CACHE_MAX {
+        cache.pop_front();
+    }
+    cache.push_back((app.to_string(), pixels.clone()));
+    Some(pixels)
+}
+
+thread_local! {
+    static ICONS: std::cell::RefCell<IconCache> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static D2D_FACTORY: std::cell::OnceCell<ID2D1Factory> = const { std::cell::OnceCell::new() };
+}
+
+/// The calling thread's Direct2D factory. Every factory keeps a device and caches of its own
+/// (a few MB), so all windows share one.
+pub(crate) fn d2d_factory() -> Result<ID2D1Factory> {
+    D2D_FACTORY.with(|cell| {
+        if let Some(factory) = cell.get() {
+            return Ok(factory.clone());
+        }
+        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        Ok(cell.get_or_init(|| factory).clone())
+    })
+}
+
 /// A 32-bit premultiplied DIB that Direct2D draws into and UpdateLayeredWindow presents.
 pub struct LayeredSurface {
     d2d: ID2D1Factory,
@@ -362,7 +404,7 @@ pub struct Backdrop {
 
 impl LayeredSurface {
     pub fn new() -> Result<Self> {
-        let d2d: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let d2d = d2d_factory()?;
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.is_invalid() {
             return Err(windows::core::Error::from_win32());
@@ -406,6 +448,25 @@ impl LayeredSurface {
     pub fn set_backdrop(&mut self, b: Option<Backdrop>) {
         self.backdrop = b;
         self.backdrop_bmp = None;
+    }
+
+    /// Gives back the backbuffer and the decoded pictures of a window that has been hidden.
+    /// The next draw makes them again.
+    pub fn release(&mut self) {
+        self.target = None;
+        self.images.clear();
+        self.backdrop = None;
+        self.backdrop_bmp = None;
+        if !self.bitmap.is_invalid() {
+            unsafe {
+                SelectObject(self.dc, self.old);
+                let _ = DeleteObject(self.bitmap);
+            }
+            self.bitmap = HBITMAP::default();
+            self.bits = std::ptr::null_mut();
+        }
+        self.width = 0;
+        self.height = 0;
     }
 
     fn target(&mut self) -> Result<ID2D1DCRenderTarget> {
@@ -478,8 +539,8 @@ impl LayeredSurface {
             let (w, h, mut data);
             if let Some(app) = path.strip_prefix("icon:") {
                 // "icon:<exe path or shell:AppsFolder\AppId>": the app's own shell icon.
-                let p = crate::launcher::icons::load(wic, app, 96)?;
-                (w, h, data) = (p.w, p.h, p.data);
+                let p = ICONS.with(|c| cached_icon(&mut c.borrow_mut(), app, || crate::launcher::icon_helper::load(wic, app, ICON_PX)))?;
+                (w, h, data) = (p.w, p.h, p.data.clone());
             } else {
                 let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
                 let frame = decoder.GetFrame(0).ok()?;
@@ -655,3 +716,56 @@ pub fn font_cache_dir(skin_root_name: &str) -> PathBuf {
     crate::log::dir().join("fonts").join(skin_root_name)
 }
 
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn a_released_surface_draws_again() {
+        let mut surface = LayeredSurface::new().expect("surface");
+        surface.ensure_size(64, 32).expect("size");
+        surface.release();
+        assert_eq!((surface.width, surface.height), (0, 0));
+        assert!(surface.bitmap.is_invalid() && surface.bits.is_null());
+        surface.release();
+        surface.ensure_size(64, 32).expect("size again");
+        assert!(!surface.bitmap.is_invalid() && !surface.bits.is_null());
+    }
+}
+
+#[cfg(test)]
+mod factory_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn surfaces_on_one_thread_share_a_factory() {
+        let a = LayeredSurface::new().expect("surface");
+        let b = LayeredSurface::new().expect("surface");
+        assert_eq!(a.d2d.as_raw(), b.d2d.as_raw());
+    }
+}
+
+#[cfg(test)]
+mod icon_cache_tests {
+    use super::*;
+    use crate::launcher::icons::Pixels;
+
+    fn icon() -> Option<Pixels> {
+        Some(Pixels { w: 1, h: 1, data: vec![0; 4] })
+    }
+
+    #[test]
+    fn an_icon_is_loaded_once_and_the_oldest_makes_room() {
+        let mut cache = IconCache::new();
+        assert!(cached_icon(&mut cache, "a", icon).is_some());
+        assert!(cached_icon(&mut cache, "a", || panic!("loaded twice")).is_some());
+        assert!(cached_icon(&mut cache, "missing", || None).is_none());
+        assert_eq!(cache.len(), 1, "a failed load is tried again");
+        for i in 0..ICON_CACHE_MAX {
+            assert!(cached_icon(&mut cache, &i.to_string(), icon).is_some());
+        }
+        assert_eq!(cache.len(), ICON_CACHE_MAX);
+        assert!(!cache.iter().any(|(name, _)| name == "a"));
+    }
+}

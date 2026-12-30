@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -161,6 +161,7 @@ pub struct Renderer {
     comp: Compositor,
     device: CompositionGraphicsDevice,
     d3d: ID3D11Device,
+    d2d: ID2D1Device,
     art: Art,
     // Dropping the target disconnects the window, so it is held for as long as the scene.
     _target: DesktopWindowTarget,
@@ -177,7 +178,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(hwnd: HWND) -> Result<Self> {
         let comp = Compositor::new()?;
-        let (d3d, device, factory) = unsafe { graphics_device(&comp)? };
+        let (d3d, d2d, device, factory) = unsafe { graphics_device(&comp)? };
         let target = unsafe { comp.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)? };
         unsafe {
             let on: i32 = 1;
@@ -206,6 +207,7 @@ impl Renderer {
             comp,
             device,
             d3d,
+            d2d,
             art,
             _target: target,
             stage,
@@ -216,6 +218,22 @@ impl Renderer {
         };
         r.dot = r.picture(DOT_PX, DOT_PX, &|p| p.dot(DOT_PX as f32, r.ink))?;
         Ok(r)
+    }
+
+    /// Gives back what drawing left cached. Pictures already made stay.
+    pub fn trim(&self) {
+        unsafe {
+            self.d2d.ClearResources(0);
+            let context = self.d3d.GetImmediateContext();
+            match context.and_then(|c| {
+                c.ClearState();
+                c.Flush();
+                self.d3d.cast::<IDXGIDevice3>()
+            }) {
+                Ok(device) => device.Trim(),
+                Err(e) => crate::warn!("dock keeps its drawing caches: {e}"),
+            }
+        }
     }
 
     /// The whole scene and its size, for reading it back.
@@ -386,12 +404,12 @@ pub(super) unsafe fn d3d(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
 
 /// The compositor's drawing device and the Direct2D factory behind it. Geometry and strokes must
 /// come from that factory: one from another spoils every surface until the next commit.
-unsafe fn graphics_device(comp: &Compositor) -> Result<(ID3D11Device, CompositionGraphicsDevice, ID2D1Factory)> {
+unsafe fn graphics_device(comp: &Compositor) -> Result<(ID3D11Device, ID2D1Device, CompositionGraphicsDevice, ID2D1Factory)> {
     // Icons are drawn once and animated by DWM on the GPU, so drawing them in software costs
     // nothing per frame and leaves the graphics driver (some 50 MB) out of this process.
     let device = d3d(D3D_DRIVER_TYPE_WARP).or_else(|_| d3d(D3D_DRIVER_TYPE_HARDWARE))?;
     let d2d = D2D1CreateDevice(&device.cast::<IDXGIDevice>()?, None)?;
     let composed = comp.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d)?;
     let factory = d2d.GetFactory()?;
-    Ok((device, composed, factory))
+    Ok((device, d2d, composed, factory))
 }

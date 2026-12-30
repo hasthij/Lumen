@@ -9,6 +9,9 @@ One small Windows 11 app that replaces several tools:
 | **Clear taskbar** | TranslucentTB | Transparent, tinted or blurred taskbar per situation (desktop, maximized window, Start, Task View), with a restore button and a fail-safe. |
 | **Island** | Dynamic-island style widgets | A floating panel with system, shelf and launch tabs, clipboard cards (you pick how many show at once) with pin, delete and search, a volume/brightness HUD, a Sound tab (dropdowns for the output and input device, per-app mixer with any colour you pick per slider, microphone volume and mute, brightness) and a Media tab. Global shortcuts can mute the microphone (Ctrl+Alt+M by default) or change its volume. The Media tab works with any player that has a Windows media session (Spotify, YouTube Music in a browser, VLC and others): title, controls, seek bar, and the album cover with a matching colour tint. When a player publishes no cover, it is looked up online by artist and title (only that text is sent). |
 | **MacNotif** | Notification banners | macOS-style notification stack with real backdrop blur, app and avatar pictures, and native sounds kept. |
+| **Dock** (off by default) | The taskbar's app icons | macOS-style Dock with magnification, genie minimize, window previews on hover, a downloads stack, a tray button and smart hide. It hides the Windows taskbar while on and brings it back when off, on quit, or if Lumen crashes. |
+| **Top bar** (off by default) | — | macOS-style menu bar with a system menu, the front app's menus, status items and glass that follows what is behind it. |
+| **Window blur** | — | Solid, clear, blurred or acrylic backgrounds for the taskbar, Start menu, search and notification centre. |
 
 Everything is configurable from a Windows 11 style settings window (a sidebar for the pages, tabs inside each page, Mica backdrop, theme colours including Ultra black, live sliders).
 

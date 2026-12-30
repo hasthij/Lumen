@@ -47,6 +47,8 @@ pub enum Zone {
     View,
     Window,
     Help,
+    /// A title of the app's own menu bar, by its place there.
+    Menu(u8),
     Snap,
     Tray,
     Battery,
@@ -76,6 +78,8 @@ pub struct State {
     pub solid: bool,
     /// Parts switched off in the settings.
     pub off: Off,
+    /// The app's own menu titles; empty for one whose menus cannot be read.
+    pub native: Vec<super::appmenu::Title>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -83,6 +87,44 @@ pub struct Off {
     pub menus: bool,
     pub search: bool,
     pub battery_percent: bool,
+    pub snap: bool,
+    pub tray: bool,
+    pub battery: bool,
+    pub volume: bool,
+    pub wifi: bool,
+    pub controls: bool,
+    pub clock: bool,
+}
+
+impl Off {
+    pub fn new(cfg: &crate::config::TopBarConfig) -> Self {
+        Self {
+            menus: !cfg.menus,
+            search: !cfg.search,
+            battery_percent: !cfg.battery_percent,
+            snap: !cfg.snap,
+            tray: !cfg.tray,
+            battery: !cfg.battery,
+            volume: !cfg.volume,
+            wifi: !cfg.wifi,
+            controls: !cfg.controls,
+            clock: !cfg.clock,
+        }
+    }
+
+    fn hides(self, zone: Zone) -> bool {
+        match zone {
+            Zone::Search => self.search,
+            Zone::Snap => self.snap,
+            Zone::Tray => self.tray,
+            Zone::Battery => self.battery,
+            Zone::Volume => self.volume,
+            Zone::Wifi => self.wifi,
+            Zone::Controls => self.controls,
+            Zone::Clock => self.clock,
+            _ => false,
+        }
+    }
 }
 
 /// Where a zone lies along the bar, in 96-DPI units.
@@ -205,11 +247,24 @@ fn label(text: &str, weight: u32) -> Part {
 /// The menus beside the app's name.
 const MENUS: [(Zone, &str); 5] = [(Zone::File, "File"), (Zone::Edit, "Edit"), (Zone::View, "View"), (Zone::Window, "Window"), (Zone::Help, "Help")];
 
+/// The app's own titles where it has them, else the general ones. There is always a Window menu.
+fn menus(state: &State) -> Vec<(Zone, &str)> {
+    if state.off.menus {
+        return Vec::new();
+    }
+    if state.native.is_empty() {
+        return MENUS.to_vec();
+    }
+    let own = state.native.iter().map(|t| (Zone::Menu(t.position), t.label.as_str()));
+    let window = (!state.native.iter().any(|t| t.label == "Window")).then_some((Zone::Window, "Window"));
+    own.chain(window).collect()
+}
+
 fn left(state: &State) -> Vec<(Zone, Vec<Part>)> {
     let mut zones = vec![(Zone::Start, vec![Part::Logo])];
     if !state.app.is_empty() {
         zones.push((Zone::App, vec![label(&state.app, 700)]));
-        for (zone, name) in MENUS.into_iter().filter(|_| !state.off.menus) {
+        for (zone, name) in menus(state) {
             zones.push((zone, vec![label(name, 400)]));
         }
     }
@@ -227,14 +282,13 @@ fn right(state: &State) -> Vec<(Zone, Vec<Part>)> {
         zones.push((Zone::Volume, vec![glyph(speaker_glyph(level, muted), GLYPH_SIZE, INK)]));
     }
     zones.push((Zone::Wifi, vec![glyph(WIFI, GLYPH_SIZE, if state.online { INK } else { DIMMED })]));
-    if !state.off.search {
-        zones.push((Zone::Search, vec![glyph(SEARCH, GLYPH_SIZE, INK)]));
-    }
+    zones.push((Zone::Search, vec![glyph(SEARCH, GLYPH_SIZE, INK)]));
     zones.push((Zone::Controls, vec![Part::Controls]));
     if let Some(dot) = privacy_dot(state.camera, state.microphone) {
         zones.push((Zone::Privacy, vec![Part::Dot(dot)]));
     }
     zones.push((Zone::Clock, vec![label(&state.clock, 600)]));
+    zones.retain(|(zone, _)| !state.off.hides(*zone));
     zones
 }
 
@@ -322,7 +376,7 @@ mod tests {
 
     #[test]
     fn parts_switched_off_are_left_out() {
-        let off = State { off: Off { menus: true, search: true, battery_percent: true }, ..state() };
+        let off = State { off: Off { menus: true, search: true, battery_percent: true, ..Default::default() }, ..state() };
         let spans = zones(&off);
         assert!(!spans.iter().any(|s| matches!(s.zone, Zone::File | Zone::Help | Zone::Search)), "{spans:?}");
         let battery = |spans: &[Span]| spans.iter().find(|s| s.zone == Zone::Battery).map_or(0.0, |s| s.w);
@@ -344,6 +398,22 @@ mod tests {
     fn the_app_name_is_followed_by_its_menus() {
         let shown: Vec<Zone> = zones(&state()).iter().map(|s| s.zone).take(7).collect();
         assert_eq!(shown, [Zone::Start, Zone::App, Zone::File, Zone::Edit, Zone::View, Zone::Window, Zone::Help]);
+    }
+
+    #[test]
+    fn an_apps_own_titles_replace_the_general_ones() {
+        let title = |label: &str, position| super::super::appmenu::Title { label: label.into(), position };
+        let own = State { native: vec![title("File", 0), title("Create", 1)], ..state() };
+        let shown: Vec<Zone> = zones(&own).iter().map(|s| s.zone).take(5).collect();
+        assert_eq!(shown, [Zone::Start, Zone::App, Zone::Menu(0), Zone::Menu(1), Zone::Window]);
+    }
+
+    #[test]
+    fn each_status_icon_can_be_switched_off_on_its_own() {
+        let cfg = crate::config::TopBarConfig { wifi: false, clock: false, ..Default::default() };
+        let shown: Vec<Zone> = zones(&State { off: Off::new(&cfg), ..state() }).iter().map(|s| s.zone).collect();
+        assert!(!shown.contains(&Zone::Wifi) && !shown.contains(&Zone::Clock), "{shown:?}");
+        assert!(shown.contains(&Zone::Volume) && shown.contains(&Zone::Controls), "{shown:?}");
     }
 
     #[test]

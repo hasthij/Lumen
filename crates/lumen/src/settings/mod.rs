@@ -132,10 +132,10 @@ const SITUATIONS: &[(Sit, &str, &str)] = &[
 ];
 
 const MODES: &[(&str, &str)] = &[("normal", "Off"), ("clear", "Transparent"), ("tinted", "Tinted"), ("blur", "Blur"), ("acrylic", "Acrylic")];
-/// The Start menu and notification center take the same looks, without the tint-only one.
-const SURFACE_MODES: &[(&str, &str)] = &[("normal", "Off"), ("clear", "Transparent"), ("blur", "Blur"), ("acrylic", "Acrylic")];
 const SURFACES: &[(Sit, &str, &str)] = &[
     (Sit::StartMenu, "Start menu", "The menu itself"),
+    (Sit::Search, "Search", "The search flyout"),
+    (Sit::QuickSettings, "Quick Settings", "Wi-Fi, volume and media flyout"),
     (Sit::Notifications, "Notification center", "Notifications and calendar"),
 ];
 
@@ -149,6 +149,8 @@ pub enum Sit {
     Start,
     TaskView,
     StartMenu,
+    Search,
+    QuickSettings,
     Notifications,
 }
 
@@ -188,6 +190,7 @@ enum Slider {
     TbOpacity(Sit),
     TbHue(Sit),
     TbLight(Sit),
+    TbFrost(Sit),
     Dock(DockSlider),
     Top(TopSlider),
 }
@@ -200,6 +203,7 @@ enum Hit {
     Autostart,
     Module(&'static str),
     Fullscreen,
+    LnGlass,
     /// Shortcut field: "launcher", "mic_mute", "mic_up" or "mic_down".
     Hotkey(&'static str),
     MaxMinus,
@@ -258,6 +262,8 @@ enum Hit {
     RefreshSkins,
     TbMode(Sit, &'static str),
     TbColor(Sit, u32),
+    /// Give every other window of the same kind this one's look.
+    TbCopy(Sit),
     QuitTtb,
     RestoreTaskbar,
     RestartExplorer,
@@ -522,6 +528,8 @@ impl Settings {
             Sit::Start => &mut self.cfg.taskbar.start,
             Sit::TaskView => &mut self.cfg.taskbar.task_view,
             Sit::StartMenu => &mut self.cfg.taskbar.start_menu,
+            Sit::Search => &mut self.cfg.taskbar.search,
+            Sit::QuickSettings => &mut self.cfg.taskbar.quick_settings,
             Sit::Notifications => &mut self.cfg.taskbar.notifications,
         }
     }
@@ -533,6 +541,8 @@ impl Settings {
             Sit::Start => &self.cfg.taskbar.start,
             Sit::TaskView => &self.cfg.taskbar.task_view,
             Sit::StartMenu => &self.cfg.taskbar.start_menu,
+            Sit::Search => &self.cfg.taskbar.search,
+            Sit::QuickSettings => &self.cfg.taskbar.quick_settings,
             Sit::Notifications => &self.cfg.taskbar.notifications,
         }
     }
@@ -575,6 +585,7 @@ impl Settings {
             Slider::MnRadius => (self.cfg.macnotif.radius as f32 - 8.0) / 22.0,
             Slider::MnIcon => (self.cfg.macnotif.icon_size as f32 - 36.0) / 20.0,
             Slider::TbOpacity(s) => self.look(s).opacity,
+            Slider::TbFrost(s) => self.look(s).frost,
             Slider::TbHue(s) => hsv_of(&self.look(s).color, [0.0; 3]).0 / 360.0,
             Slider::TbLight(s) => hsv_of(&self.look(s).color, [0.0; 3]).2,
             Slider::Dock(s) => s.position(&self.cfg.dock),
@@ -642,6 +653,7 @@ impl Settings {
             Slider::MnRadius => self.cfg.macnotif.radius = (8.0 + t * 22.0).round() as u32,
             Slider::MnIcon => self.cfg.macnotif.icon_size = (36.0 + t * 20.0).round() as u32,
             Slider::TbOpacity(sit) => self.look_mut(sit).opacity = (t * 100.0).round() / 100.0,
+            Slider::TbFrost(sit) => self.look_mut(sit).frost = (t * 100.0).round() / 100.0,
             Slider::TbHue(sit) | Slider::TbLight(sit) => {
                 let (h, _, v) = hsv_of(&self.look(sit).color, [0.0; 3]);
                 let (h, v) = if matches!(s, Slider::TbHue(_)) { (t * 360.0, v.max(0.2)) } else { (h, t) };
@@ -683,6 +695,7 @@ impl Settings {
             Slider::MnRadius => format!("{} px", self.cfg.macnotif.radius),
             Slider::MnIcon => format!("{} px", self.cfg.macnotif.icon_size),
             Slider::TbOpacity(sit) => format!("{}%", (self.look(sit).opacity * 100.0).round()),
+            Slider::TbFrost(sit) => format!("{}%", (self.look(sit).frost * 100.0).round()),
             Slider::TintHue | Slider::ClockHue | Slider::TbHue(_) => "Hue".into(),
             Slider::TintLight | Slider::TbLight(_) => "Brightness".into(),
             Slider::ClockSat => "Saturation".into(),
@@ -882,6 +895,10 @@ impl Settings {
                 self.cfg.launcher.search_engine = id.into();
                 self.commit_config();
             }
+            Hit::LnGlass => {
+                self.cfg.launcher.glass = !self.cfg.launcher.glass;
+                self.commit_config();
+            }
             Hit::Fullscreen => {
                 self.cfg.launcher.ignore_in_fullscreen = !self.cfg.launcher.ignore_in_fullscreen;
                 self.commit_config();
@@ -1019,6 +1036,14 @@ impl Settings {
             }
             Hit::TbColor(sit, c) => {
                 self.look_mut(sit).color = theme::to_hex(theme::rgb(c));
+                self.commit_config();
+            }
+            Hit::TbCopy(sit) => {
+                let look = self.look(sit).clone();
+                let flyout = SURFACES.iter().any(|s| s.0 == sit);
+                for other in if flyout { SURFACES } else { SITUATIONS } {
+                    *self.look_mut(other.0) = look.clone();
+                }
                 self.commit_config();
             }
             Hit::QuitTtb => self.changes.push(Change::QuitTranslucentTB),
@@ -1337,7 +1362,7 @@ impl Settings {
             Page::Launcher => ("Launcher", "Search apps, files, settings and more"),
             Page::Island => ("Island", "Clipboard history and media, docked to a screen edge"),
             Page::MacNotif => ("Notifications", "macOS-style notification stack, in any corner"),
-            Page::Taskbar => ("Window blur", "Taskbar, Start menu and notification centre"),
+            Page::Taskbar => ("Window blur", "Taskbar, Start, Search and flyouts"),
             Page::Dock => ("Dock", "Mac-style dock for your apps and windows"),
             Page::TopBar => ("Top bar", "Mac-style menu bar with menus, clock and status"),
             Page::About => ("About", "Lumen"),
@@ -1598,7 +1623,7 @@ impl Settings {
                     ("launcher", "Launcher", "PowerToys Run replacement", self.cfg.modules.launcher),
                     ("island", "Island", "Clipboard history and media dock", self.cfg.modules.island),
                     ("macnotif", "Notifications", "macOS-style notification stack", self.cfg.modules.macnotif),
-                    ("taskbar", "Window blur", "Taskbar, Start menu, notifications", self.cfg.modules.taskbar),
+                    ("taskbar", "Window blur", "Taskbar, Start, Search and flyouts", self.cfg.modules.taskbar),
                     ("dock", "Dock", "Mac-style dock for your apps", self.cfg.modules.dock),
                     ("topbar", "Top bar", "Mac-style menu bar with clock and status", self.cfg.modules.topbar),
                 ];
@@ -2061,6 +2086,7 @@ impl Settings {
     }
 
     fn launcher_look(&mut self, mut y: f32) -> f32 {
+        y = self.toggle_card(y, "Glass", "Frosted blur behind the launcher", self.cfg.launcher.glass, Hit::LnGlass);
         let right = RIGHT;
         self.card(y, CARD_H, "Results shown", "How many rows the launcher shows at once");
         let plus = Rect::new(right - 32.0, y + 18.0, 32.0, 32.0);
@@ -2157,15 +2183,21 @@ impl Settings {
     }
 
     fn taskbar_looks(&mut self, mut y: f32) -> f32 {
-        let surfaces = SURFACES.iter().map(|s| (s, SURFACE_MODES));
-        let taskbar = SITUATIONS.iter().map(|s| (s, MODES));
-        for (&(sit, title, desc), modes) in surfaces.chain(taskbar) {
+        let surfaces = SURFACES.iter().map(|s| (s, true));
+        let taskbar = SITUATIONS.iter().map(|s| (s, false));
+        for (&(sit, title, desc), flyout) in surfaces.chain(taskbar) {
             let look = self.look(sit).clone();
             let detailed = matches!(look.mode.as_str(), "tinted" | "blur" | "acrylic");
-            let h = if detailed { 196.0 } else { 68.0 };
+            // Only the menus' acrylic is ours to tune; the taskbar's comes from Windows.
+            let frosted = flyout && look.mode == "acrylic";
+            let h = match (detailed, frosted) {
+                (false, _) => 68.0,
+                (true, false) => 196.0,
+                (true, true) => 222.0,
+            };
             self.card(y, h, title, desc);
-            let opts: Vec<(&str, Hit)> = modes.iter().map(|(id, name)| (*name, Hit::TbMode(sit, id))).collect();
-            let sel = modes.iter().position(|(id, _)| *id == look.mode).unwrap_or(0);
+            let opts: Vec<(&str, Hit)> = MODES.iter().map(|(id, name)| (*name, Hit::TbMode(sit, id))).collect();
+            let sel = MODES.iter().position(|(id, _)| *id == look.mode).unwrap_or(0);
             self.segmented(RIGHT, y + 34.0, &opts, sel);
             if detailed {
                 // Colour swatches, then opacity, hue and brightness sliders.
@@ -2185,6 +2217,10 @@ impl Settings {
                 let (h, _, _) = theme::to_hsv(current);
                 let lights: Vec<Color> = (0..=4).map(|i| { let c = theme::hsv(h, 0.65, i as f32 * 0.25); rgba(c[0], c[1], c[2], 1.0) }).collect();
                 self.slider_row(y + 158.0, "Brightness", Slider::TbLight(sit), Some(&lights));
+                if frosted {
+                    self.slider_row(y + 184.0, "Frost", Slider::TbFrost(sit), None);
+                }
+                self.button(RIGHT, cy, "Apply to all", Hit::TbCopy(sit));
             }
             y += h;
         }
@@ -2418,6 +2454,7 @@ mod tab_tests {
             s.look_mut(look).mode = "tinted".into();
             cfg = s.cfg.clone();
         }
+        cfg.taskbar.search.mode = "acrylic".into();
         let status = Status { translucenttb: true, ..Default::default() };
         let mut s = Settings::new(HWND::default(), &cfg, status, 1.0, false);
         s.closed = true;
@@ -2478,13 +2515,25 @@ mod tab_tests {
             MnTest MnTestApp(0) MnTestApp(1) MnTestApp(2) MnFullscreen MnFocus MnBlockWin MnCorner( MnMonitor( MnMode( MnOrder( \
             Slider(MnMax Slider(MnTimeout Slider(MnWidth Slider(MnGap Slider(MnMargin Slider(MnRadius Slider(MnIcon MnIconBg MnLetter \
             Slider(MnBlur Slider(MnSat Slider(MnTint MnLive \
-            QuitTtb RestoreTaskbar RestartExplorer TbMode( TbColor( Slider(TbOpacity( Slider(TbHue( Slider(TbLight( \
+            QuitTtb RestoreTaskbar RestartExplorer TbMode( TbColor( TbCopy( Slider(TbOpacity( Slider(TbHue( Slider(TbLight( Slider(TbFrost( \
             Module(\"dock\") Module(\"topbar\") TopBarChoice(\"autohide\" TopBarChoice(\"style\" TopBarSwitch(\"menus\") TopBarSwitch(\"search\") TopBarSwitch(\"percent\") TopBarSwitch(\"blur\") Slider(Top(Opacity) Slider(Top(Hue) Slider(Top(Light) DockChoice(\"style\" DockChoice(\"position\" DockChoice(\"autohide\" DockChoice(\"effect\" \
             DockSwitch(\"magnify\") DockSwitch(\"reserve\") DockSwitch(\"taskbar\") DockSwitch(\"start\") DockSwitch(\"search\") DockSwitch(\"tray\") DockSwitch(\"bin\") DockSwitch(\"clock\") \
             DockSwitch(\"running\") DockSwitch(\"recents\") DockSwitch(\"dots\") DockSwitch(\"labels\") DockSwitch(\"into_icon\") DockSwitch(\"click_minimizes\") DockSwitch(\"bounce\") DockSwitch(\"genie\") DockSwitch(\"blur\") \
             Slider(Dock(Size) Slider(Dock(Magnification) Slider(Dock(Spread) Slider(Dock(Speed) Slider(Dock(EffectMs) Slider(Dock(Opacity) Slider(Dock(Radius) Slider(Dock(EdgeGap) Slider(Dock(Hue) Slider(Dock(Light)";
         let missing: Vec<&str> = expected.split_whitespace().filter(|e| !all.lines().any(|h| h.starts_with(e))).collect();
         assert!(missing.is_empty(), "not reachable: {missing:?}");
+    }
+
+    #[test]
+    fn apply_to_all_copies_a_look_to_its_own_kind_only() {
+        let mut s = window();
+        let desktop = s.look(Sit::Desktop).clone();
+        s.look_mut(Sit::Search).mode = "blur".into();
+        s.click(Hit::TbCopy(Sit::Search), 0.0);
+        for sit in [Sit::StartMenu, Sit::Search, Sit::QuickSettings, Sit::Notifications] {
+            assert_eq!(s.look(sit).mode, "blur", "{sit:?}");
+        }
+        assert_eq!(s.look(Sit::Desktop), &desktop);
     }
 
     #[test]

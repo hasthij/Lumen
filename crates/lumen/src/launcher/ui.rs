@@ -161,7 +161,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(hwnd: HWND, icon_msg: u32) -> Result<Self> {
         unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d = crate::gfx::d2d_factory()?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut sys = None;
             dwrite.GetSystemFontCollection(&mut sys, false)?;
@@ -191,6 +191,7 @@ impl Renderer {
     pub fn release(&mut self) {
         self.target = None;
         self.bitmaps.clear();
+        self.loader.drop_large();
     }
 
     fn format(&mut self, size: f32, weight: u32, kind: u8) -> Result<IDWriteTextFormat> {

@@ -173,7 +173,59 @@ fn watch_dirs() -> Vec<String> {
     .collect()
 }
 
+/// Argument that makes Lumen print the app list and exit.
+pub(crate) const SCAN_ARG: &str = "--scan-apps";
+
+/// The installed apps. Listing them leaves several MB of shell data behind in whichever
+/// process does it, so a short-lived copy of Lumen does it and exits.
 pub(crate) fn scan() -> Vec<App> {
+    scan_in_helper().unwrap_or_else(|why| {
+        crate::warn!("app list helper failed, listing apps here: {why}");
+        scan_here()
+    })
+}
+
+/// The helper's side of `scan`.
+pub(crate) fn print_scan() -> std::io::Result<()> {
+    std::io::Write::write_all(&mut std::io::stdout().lock(), encode(&scan_here()).as_bytes())
+}
+
+fn scan_in_helper() -> Result<Vec<App>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let out = std::process::Command::new(exe).arg(SCAN_ARG).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(out.status.to_string());
+    }
+    let apps = decode(&String::from_utf8_lossy(&out.stdout));
+    if apps.is_empty() {
+        return Err("it listed nothing".into());
+    }
+    Ok(apps)
+}
+
+/// One app per line; neither shell names nor paths can hold a tab or a line break.
+fn encode(apps: &[App]) -> String {
+    apps.iter()
+        .map(|a| format!("{}\t{}\t{}\t{}\n", a.name, a.launch, a.path.as_deref().unwrap_or(""), u8::from(a.packaged)))
+        .collect()
+}
+
+fn decode(text: &str) -> Vec<App> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (name, launch, path, packaged) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+            Some(App {
+                name: name.into(),
+                launch: launch.into(),
+                path: (!path.is_empty()).then(|| path.into()),
+                packaged: packaged == "1",
+            })
+        })
+        .collect()
+}
+
+fn scan_here() -> Vec<App> {
     let mut apps = scan_apps_folder();
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     for desktop in [format!(r"{}\Desktop", env("USERPROFILE")), format!(r"{}\Desktop", env("PUBLIC"))] {
@@ -258,5 +310,26 @@ fn known_folder_path(id: &str) -> Option<String> {
         let base = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         Some(format!("{}\\{rest}", base?))
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::{decode, encode, App};
+
+    #[test]
+    fn the_helpers_app_list_arrives_as_it_was_sent() {
+        let sent = [
+            App { name: "Café Notes".into(), launch: r"shell:AppsFolder\x!App".into(), path: None, packaged: true },
+            App { name: "Tool".into(), launch: r"C:\a b\Tool.lnk".into(), path: Some(r"C:\a b\tool.exe".into()), packaged: false },
+        ];
+        let got = decode(&encode(&sent));
+        assert_eq!(format!("{got:?}"), format!("{sent:?}"));
+    }
+
+    #[test]
+    fn a_cut_off_or_empty_reply_lists_nothing_extra() {
+        assert!(decode("").is_empty());
+        assert!(decode("Half\tC:\\half.lnk").is_empty());
     }
 }

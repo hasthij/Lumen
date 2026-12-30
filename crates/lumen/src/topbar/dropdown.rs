@@ -320,6 +320,7 @@ impl<A: Copy> Dropdown<A> {
             }
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.surface.release();
     }
 
     /// The mouse moved to `y` (window pixels), or left.
@@ -476,9 +477,9 @@ mod tests {
 
     fn lines() -> Vec<Line> {
         vec![
-            Line::Item { label: "Copy".into(), hint: "Ctrl+C", act: Some(Act::Minimize) },
+            Line::Item { label: "Copy".into(), hint: "Ctrl+C".into(), act: Some(Act::Minimize) },
             Line::Separator,
-            Line::Item { label: "Unavailable".into(), hint: "", act: None },
+            Line::Item { label: "Unavailable".into(), hint: "".into(), act: None },
         ]
     }
 
@@ -524,7 +525,7 @@ mod tests {
 
     #[test]
     fn a_letter_jumps_between_the_lines_that_start_with_it() {
-        let item = |label: &str, act| Line::Item { label: label.into(), hint: "", act };
+        let item = |label: &str, act| Line::Item { label: label.into(), hint: "".into(), act };
         let lines = vec![item("Copy", Some(Act::Minimize)), item("Cut", None), item("Paste", Some(Act::Minimize)), item("close", Some(Act::Minimize))];
         let (_, rows) = layout(&lines, None, &mut measure);
         assert_eq!(jump(&rows, &lines, None, 'C'), Some(0));
@@ -536,7 +537,7 @@ mod tests {
     #[test]
     fn a_long_line_widens_the_panel() {
         let narrow = layout(&lines(), None, &mut measure).0.width;
-        let long: Vec<Line> = vec![Line::Item { label: "x".repeat(80), hint: "Ctrl+Shift+N", act: None }];
+        let long: Vec<Line> = vec![Line::Item { label: "x".repeat(80), hint: "Ctrl+Shift+N".into(), act: None }];
         assert!(layout(&long, None, &mut measure).0.width > narrow);
     }
 }

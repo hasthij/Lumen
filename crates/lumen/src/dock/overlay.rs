@@ -15,7 +15,7 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice3, IDCompositionDesktopDevice, IDCompositionEffectGroup, IDCompositionMatrixTransform3D, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DwmUnregisterThumbnail, DWMWA_TRANSITIONS_FORCEDISABLED, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
+    DwmFlush, DwmSetWindowAttribute, DwmUnregisterThumbnail, DWMWA_TRANSITIONS_FORCEDISABLED, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -30,7 +30,9 @@ const STRIPS: usize = 48;
 /// After a hitch the picture carries on from where it was; it never leaps to catch up.
 const LONGEST_STEP: f32 = 1.0 / 60.0;
 /// The real window needs this long to be drawn after it comes back.
-const LANDING_SECONDS: f32 = 0.04;
+const LANDING_SECONDS: f32 = 0.06;
+/// Then its picture melts away: cut off at once, the window's shadow and corners pop in.
+const HANDOVER_SECONDS: f32 = 0.09;
 /// A program that does not answer must not keep its picture on the screen.
 const LANDING_LIMIT: f32 = 0.3;
 /// The plain effect fades in its last part.
@@ -81,54 +83,56 @@ struct Run {
     last: Option<Instant>,
     /// The real window was asked to come back at this time.
     landing: Option<Instant>,
+    /// Windows' animation for the window is off and has to be put back.
+    muted: bool,
     landed: Option<Instant>,
+}
+
+/// Where an open window was: what is seen of it, and with its invisible borders.
+#[derive(Clone, Copy)]
+struct Place {
+    frame: RECT,
+    outer: RECT,
+}
+
+impl Place {
+    /// The one a picture of this size covers. Laid over the other it is stretched by the borders,
+    /// and jumps where it changes places with the real window.
+    fn under(&self, size: SIZE) -> RECT {
+        let fits = |r: &RECT| size.cx == r.right - r.left && size.cy == r.bottom - r.top;
+        if !fits(&self.frame) && fits(&self.outer) {
+            self.outer
+        } else {
+            self.frame
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Overlay {
     run: Option<Run>,
     /// Where windows were when they were last seen open.
-    places: HashMap<isize, RECT>,
-    /// Windows whose own minimize animation is turned off.
-    muted: Vec<isize>,
+    places: HashMap<isize, Place>,
 }
 
 impl Overlay {
-    /// Keeps up with the open windows. `mute` turns off Windows' own animation for them.
-    pub fn watch(&mut self, wins: &[Win], mute: bool) {
+    /// Keeps up with the open windows.
+    pub fn watch(&mut self, wins: &[Win]) {
         self.places.retain(|h, _| wins.iter().any(|w| w.hwnd == *h));
         for w in wins {
             self.note(w.hwnd);
-        }
-        if !mute {
-            return self.unmute();
-        }
-        self.muted.retain(|h| wins.iter().any(|w| w.hwnd == *h));
-        for w in wins {
-            if !self.muted.contains(&w.hwnd) {
-                set_transitions(w.hwnd, false);
-                self.muted.push(w.hwnd);
-            }
         }
     }
 
     /// Remembers where a window is while it is open.
     pub fn note(&mut self, hwnd: isize) {
         if !apps::is_minimized(hwnd) {
-            if let Some(r) = apps::frame(apps::hwnd(hwnd)) {
-                self.places.insert(hwnd, r);
+            let mut outer = RECT::default();
+            let known = unsafe { GetWindowRect(apps::hwnd(hwnd), &mut outer) };
+            if let (Ok(()), Some(frame)) = (known, apps::frame(apps::hwnd(hwnd))) {
+                self.places.insert(hwnd, Place { frame, outer });
             }
         }
-    }
-
-    fn unmute(&mut self) {
-        for h in self.muted.drain(..) {
-            set_transitions(h, true);
-        }
-    }
-
-    pub fn running(&self, hwnd: isize) -> bool {
-        self.run.as_ref().is_some_and(|r| r.hwnd == hwnd)
     }
 
     /// Turns an effect around half way. False when there is none for this window.
@@ -142,17 +146,21 @@ impl Overlay {
         }
     }
 
-    /// Sends a window into the Dock. `by_us` = it is still open and is minimized here.
-    pub fn minimize(&mut self, hwnd: isize, scene: Scene, by_us: bool) -> Result<()> {
+    /// Minimizes a window into the Dock.
+    pub fn minimize(&mut self, hwnd: isize, scene: Scene) -> Result<()> {
         self.close();
         self.note(hwnd);
-        let run = Run::new(hwnd, scene, self.place(hwnd), false)?;
+        let mut run = Run::new(hwnd, scene, self.place(hwnd), false)?;
         run.show()?;
-        if by_us {
-            // The picture must be up before the window goes, or the desktop shines through.
-            unsafe { run.device.WaitForCommitCompletion()? };
-            apps::minimize(hwnd);
+        // The picture must be up before the window goes, or the desktop shines through.
+        // Taken over is not yet on the screen, and the live picture follows a pass later.
+        unsafe {
+            run.device.WaitForCommitCompletion()?;
+            DwmFlush()?;
+            DwmFlush()?;
         }
+        run.mute();
+        apps::minimize(hwnd);
         self.run = Some(run);
         Ok(())
     }
@@ -165,8 +173,11 @@ impl Overlay {
         Ok(())
     }
 
-    fn place(&self, hwnd: isize) -> RECT {
-        self.places.get(&hwnd).copied().unwrap_or_else(|| normal_place(apps::hwnd(hwnd)))
+    fn place(&self, hwnd: isize) -> Place {
+        self.places.get(&hwnd).copied().unwrap_or_else(|| {
+            let r = normal_place(apps::hwnd(hwnd));
+            Place { frame: r, outer: r }
+        })
     }
 
     /// The window was opened by something else while it was on its way into the Dock.
@@ -195,8 +206,9 @@ impl Overlay {
 
     /// Ends the effect at once; a window on its way out is opened.
     pub fn close(&mut self) {
-        if let Some(run) = self.run.take() {
+        if let Some(mut run) = self.run.take() {
             if run.opening && run.landing.is_none() {
+                run.mute();
                 apps::activate(run.hwnd);
             }
         }
@@ -206,7 +218,6 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.close();
-        self.unmute();
     }
 }
 
@@ -294,18 +305,10 @@ fn matrix(a: &Mat3, upright: bool) -> Matrix4x4 {
 }
 
 impl Run {
-    fn new(hwnd: isize, scene: Scene, from: RECT, opening: bool) -> Result<Self> {
+    fn new(hwnd: isize, scene: Scene, place: Place, opening: bool) -> Result<Self> {
         let source = apps::hwnd(hwnd);
         let size = picture_size(source)?;
-        // The picture may be larger than what is seen of the window; then it starts further out.
-        let mut from = from;
-        if size.cx != from.right - from.left || size.cy != from.bottom - from.top {
-            let mut outer = RECT::default();
-            unsafe { GetWindowRect(source, &mut outer)? };
-            if size.cx == outer.right - outer.left && size.cy == outer.bottom - outer.top && !apps::is_minimized(hwnd) {
-                from = outer;
-            }
-        }
+        let from = place.under(size);
         unsafe {
             let window = window::create_effect(scene.mon, scene.dock)?;
             Self::build(hwnd, window, scene, from, size, opening).inspect_err(|_| {
@@ -340,6 +343,7 @@ impl Run {
             opening,
             last: None,
             landing: None,
+            muted: false,
             landed: None,
         };
         for i in 0..count {
@@ -381,6 +385,13 @@ impl Run {
         }
     }
 
+    /// Turns Windows' own animation off while the picture stands in for it. Only for that long:
+    /// left off, the window would snap when maximized or minimized by its own buttons.
+    fn mute(&mut self) {
+        set_transitions(self.hwnd, false);
+        self.muted = true;
+    }
+
     /// False when the effect is over.
     fn step(&mut self, now: Instant) -> Result<bool> {
         if !unsafe { IsWindow(apps::hwnd(self.hwnd)) }.as_bool() {
@@ -390,18 +401,29 @@ impl Run {
             if self.landed.is_none() && !apps::is_minimized(self.hwnd) {
                 self.landed = Some(now);
             }
-            let up = self.landed.is_some_and(|l| (now - l).as_secs_f32() > LANDING_SECONDS);
-            return Ok(!up && (now - asked).as_secs_f32() < LANDING_LIMIT);
+            let Some(landed) = self.landed else { return Ok((now - asked).as_secs_f32() < LANDING_LIMIT) };
+            let left = handover((now - landed).as_secs_f32());
+            unsafe {
+                self.whole.SetOpacity2(left)?;
+                self.device.Commit()?;
+            }
+            return Ok(left > 0.0);
         }
         let elapsed = self.last.replace(now).map(|last| (now - last).as_secs_f32());
         self.t = advance(self.t, self.opening, elapsed, self.scene.seconds);
         self.show()?;
         if self.opening && self.t == 0.0 {
+            self.mute();
             apps::activate(self.hwnd);
             self.landing = Some(now);
         }
         Ok(self.opening || self.t < 1.0)
     }
+}
+
+/// How much of the picture still shows, this long after the real window came back.
+fn handover(since: f32) -> f32 {
+    (1.0 - (since - LANDING_SECONDS) / HANDOVER_SECONDS).clamp(0.0, 1.0)
 }
 
 /// Where the effect stands one frame later. `elapsed` is None on the first frame.
@@ -412,6 +434,9 @@ fn advance(t: f32, opening: bool, elapsed: Option<f32>, seconds: f32) -> f32 {
 
 impl Drop for Run {
     fn drop(&mut self) {
+        if self.muted {
+            set_transitions(self.hwnd, true);
+        }
         unsafe {
             for b in &self.bands {
                 // Fails only when the window is gone, and its picture with it.
@@ -440,6 +465,14 @@ mod tests {
     fn apply(m: &Matrix4x4, x: f32, y: f32) -> (f32, f32) {
         let w = x * m.M14 + y * m.M24 + m.M44;
         ((x * m.M11 + y * m.M21 + m.M41) / w, (x * m.M12 + y * m.M22 + m.M42) / w)
+    }
+
+    #[test]
+    fn the_picture_is_laid_over_the_rectangle_it_was_taken_from() {
+        let p = Place { frame: RECT { left: 207, top: 100, right: 993, bottom: 733 }, outer: RECT { left: 200, top: 100, right: 1000, bottom: 740 } };
+        assert_eq!(p.under(SIZE { cx: 786, cy: 633 }), p.frame);
+        assert_eq!(p.under(SIZE { cx: 800, cy: 640 }), p.outer);
+        assert_eq!(p.under(SIZE { cx: 10, cy: 10 }), p.frame);
     }
 
     /// At the start every band must lie exactly over its part of the real window.
@@ -476,6 +509,13 @@ mod tests {
         assert_eq!(advance(0.0, false, Some(0.2), 0.26), LONGEST_STEP / 0.26);
         assert_eq!(advance(1.0, true, Some(0.007), 0.26), 1.0 - 0.007 / 0.26);
         assert_eq!(advance(0.99, false, Some(0.01), 0.26), 1.0);
+    }
+
+    #[test]
+    fn the_picture_holds_until_the_window_is_drawn_and_then_melts_away() {
+        assert_eq!((handover(0.0), handover(LANDING_SECONDS)), (1.0, 1.0));
+        assert!((handover(LANDING_SECONDS + HANDOVER_SECONDS / 2.0) - 0.5).abs() < 0.01);
+        assert_eq!(handover(LANDING_SECONDS + HANDOVER_SECONDS), 0.0);
     }
 
     #[test]

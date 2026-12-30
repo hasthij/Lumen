@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+
 /// A flush that returns faster than this did not wait for vsync (DWM off, remote session).
 const MIN_FLUSH: Duration = Duration::from_millis(2);
 /// Sleep applied after such a flush so the thread cannot spin.
@@ -47,6 +49,7 @@ impl Pacer {
     /// Runs the pacer loop on the current thread until `alive` reports false.
     /// `flush` blocks until the next vsync; `post` sends the frame message and reports success.
     pub fn run(&self, flush: impl Fn(), alive: impl Fn() -> bool, post: impl Fn() -> bool) {
+        raise_priority();
         loop {
             if !alive() {
                 return;
@@ -65,6 +68,14 @@ impl Pacer {
                 self.pending.store(false, Ordering::Release);
             }
         }
+    }
+}
+
+/// A late frame post is a visible stutter, so under load this thread goes before ordinary work.
+/// It only blocks or posts, so it cannot starve anything.
+fn raise_priority() {
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } {
+        crate::warn!("pacer: could not raise the thread priority ({e})");
     }
 }
 

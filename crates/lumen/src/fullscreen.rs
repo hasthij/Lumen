@@ -92,7 +92,10 @@ pub fn level() -> Level {
     let last = CHECKED_MS.load(Ordering::Relaxed);
     if last == u64::MAX || now.saturating_sub(last) >= CACHE_MS {
         let l = reported(probe(), now < SUSPENDED_UNTIL_MS.load(Ordering::Relaxed));
-        LEVEL.store(l as u8, Ordering::Relaxed);
+        // Skins and overlays vanish on this, so say what caused it.
+        if LEVEL.swap(l as u8, Ordering::Relaxed) != l as u8 {
+            crate::info!("fullscreen level {l:?}, window in front: {}", foreground_class());
+        }
         CHECKED_MS.store(now, Ordering::Relaxed);
         return l;
     }
@@ -113,10 +116,27 @@ fn probe() -> Level {
     if state == Some(QUNS_RUNNING_D3D_FULL_SCREEN) || state == Some(QUNS_PRESENTATION_MODE) {
         return Level::Exclusive;
     }
-    if state == Some(QUNS_BUSY) || foreground_covers_monitor() {
-        return Level::Covering;
+    covering(state == Some(QUNS_BUSY), desktop_is_foreground(), foreground_covers_monitor())
+}
+
+/// Windows can keep saying "busy" for an overlay nobody sees (screen sharing, capture tools).
+/// With the desktop itself in front nothing covers it, so that report is not believed.
+fn covering(busy: bool, desktop_in_front: bool, window_covers: bool) -> Level {
+    if !desktop_in_front && (busy || window_covers) {
+        Level::Covering
+    } else {
+        Level::None
     }
-    Level::None
+}
+
+fn foreground_class() -> String {
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(GetForegroundWindow(), &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..n])
+}
+
+pub(crate) fn desktop_is_foreground() -> bool {
+    matches!(foreground_class().as_str(), "Progman" | "WorkerW")
 }
 
 /// The window in front is someone else's, has no title bar and covers its whole monitor.
@@ -168,6 +188,14 @@ mod tests {
 
     fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn busy_report_is_ignored_while_the_desktop_is_in_front() {
+        assert_eq!(covering(true, true, false), Level::None);
+        assert_eq!(covering(true, false, false), Level::Covering);
+        assert_eq!(covering(false, false, true), Level::Covering);
+        assert_eq!(covering(false, false, false), Level::None);
     }
 
     #[test]

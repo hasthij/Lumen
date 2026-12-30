@@ -112,7 +112,7 @@ pub(crate) fn desktop_in_front() -> Option<bool> {
             // foreground window; it must not count as "an app is in front", or the clock
             // would drop behind the desktop while the menu is open.
             c if c.starts_with('#') => None,
-            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "LumenLauncher" | "LumenIsland" | "LumenMacNotif" | "LumenSettings" | "LumenApp" | "LumenDock" | "LumenDockInput" | "LumenDockEffect" | "LumenTopBar" | "" => None,
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "LumenLauncher" | "LumenIsland" | "LumenMacNotif" | "LumenSettings" | "LumenApp" | "LumenDock" | "LumenDockInput" | "LumenDockEffect" | "LumenTopBar" | "LumenSliver" | "" => None,
             _ => {
                 // Tool windows, tooltips and similar helpers aren't apps either.
                 let ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
@@ -121,6 +121,9 @@ pub(crate) fn desktop_in_front() -> Option<bool> {
         }
     }
 }
+fn watch_delay(tick_ms: u32, desktop_in_front: bool) -> u32 {
+    if desktop_in_front { tick_ms.min(DESKTOP_WATCH_MS) } else { tick_ms }
+}
 const TIMER_CLOCK: usize = 1;
 const TIMER_TRIM: usize = 2;
 const TIMER_HOTKEY_RETRY: usize = 3;
@@ -128,6 +131,9 @@ const TIMER_TASKBAR: usize = 4;
 const TIMER_TASKBAR_ATTACH: usize = 5;
 // 6 is taskbar::TAP_RETRY_TIMER.
 const TIMER_DESKTOP: usize = 7;
+/// How often skins look for a desktop that has slid over them while it is in front: Show Desktop
+/// pressed on the desktop reorders its windows without any event we are told about.
+const DESKTOP_WATCH_MS: u32 = 1_000;
 /// Explorer reorders its desktop windows shortly after it takes the foreground.
 const DESKTOP_SETTLE_MS: u32 = 250;
 const TIMER_MIC_RETRY: usize = 8;
@@ -169,6 +175,7 @@ grid_overlay: Option<crate::gridview::GridOverlay>,
     macnotif: Option<MacNotif>,
     dock: Option<Dock>,
     topbar: Option<TopBar>,
+    sliver: Option<crate::sliver::Sliver>,
     settings: Option<Settings>,
     taskbar: Option<Taskbar>,
     /// Why the taskbar module last stopped on its own, shown in settings.
@@ -181,6 +188,9 @@ grid_overlay: Option<crate::gridview::GridOverlay>,
 }
 
 pub fn run(open_settings: bool) -> Result<()> {
+    if !refuse_power_throttling() {
+        crate::warn!("could not turn power throttling off");
+    }
     let hwnd = unsafe { create_window()? };
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     APP_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
@@ -191,7 +201,7 @@ pub fn run(open_settings: bool) -> Result<()> {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     };
     let cfg = Config::load();
-    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, dock: None, topbar: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, mic_hotkey_ok: [true; 3], taskbar_created, icon: crate::icon::create() };
+    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, dock: None, topbar: None, sliver: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, mic_hotkey_ok: [true; 3], taskbar_created, icon: crate::icon::create() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|app| {
         app.add_tray();
@@ -200,6 +210,7 @@ pub fn run(open_settings: bool) -> Result<()> {
             crate::dock::restore_taskbar();
         }
         app.apply_modules();
+        crate::guard::start();
         if open_settings {
             app.open_settings();
         }
@@ -216,6 +227,7 @@ pub fn run(open_settings: bool) -> Result<()> {
     APP.with(|a| {
         if let Some(app) = a.borrow_mut().take() {
             app.remove_tray();
+            crate::taskbar::flyout::off();
         }
     });
     Ok(())
@@ -270,6 +282,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 impl App {
     fn apply_modules(&mut self) {
         self.sync_skins();
+        crate::taskbar::flyout::sync(&self.cfg);
         match (self.cfg.modules.taskbar, self.taskbar.is_some()) {
             (true, false) => {
                 self.taskbar_note.clear();
@@ -326,10 +339,18 @@ impl App {
             }
             _ => {}
         }
+        match (dock_hides_taskbar(&self.cfg), self.sliver.is_some()) {
+            (true, false) => match crate::sliver::Sliver::create() {
+                Ok(s) => self.sliver = Some(s),
+                Err(e) => crate::error!("could not keep the screen composed: {e}"),
+            },
+            (false, true) => self.sliver = None,
+            _ => {}
+        }
         match (self.cfg.modules.topbar, self.topbar.is_some()) {
             (true, false) => match TopBar::create(&self.cfg.topbar.autohide) {
                 Ok(mut bar) => {
-                    bar.set_look(&self.cfg.topbar);
+                    bar.set_look(&self.cfg.topbar, &self.cfg.island);
                     self.topbar = Some(bar);
                     crate::info!("top bar module on");
                 }
@@ -514,7 +535,7 @@ impl App {
         }
         if let Some(bar) = self.topbar.as_mut() {
             bar.set_mode(&self.cfg.topbar.autohide);
-            bar.set_look(&self.cfg.topbar);
+            bar.set_look(&self.cfg.topbar, &self.cfg.island);
         }
         self.apply_modules();
         if mic_changed {
@@ -610,6 +631,8 @@ impl App {
         }
         self.cfg.save();
         crate::taskbar::restore_windows_look();
+        // The restore covers the tray flyout too; the Dock or top bar may still want it.
+        crate::taskbar::flyout::sync(&self.cfg);
         self.taskbar_note = "Restored to Windows' normal taskbar".into();
         crate::info!("taskbar restored to normal");
         self.sync_settings();
@@ -775,6 +798,7 @@ impl App {
         }
         // One timer for all skins: wake when the soonest one needs a redraw.
         let delay = self.skins.iter_mut().map(|c| c.tick(force)).min().unwrap_or(30_000);
+        let delay = watch_delay(delay, crate::fullscreen::desktop_is_foreground());
         unsafe {
             // Coalescable: lets Windows batch our wake-up with others to save power.
             SetCoalescableTimer(self.hwnd, TIMER_CLOCK, delay, None, 30);
@@ -976,9 +1000,9 @@ impl App {
                     for c in self.skins.iter_mut() {
                         c.set_desktop_in_front(front);
                     }
-                    if front {
-                        unsafe { SetTimer(self.hwnd, TIMER_DESKTOP, DESKTOP_SETTLE_MS, None) };
-                    }
+                }
+                if !self.skins.is_empty() {
+                    unsafe { SetTimer(self.hwnd, TIMER_DESKTOP, DESKTOP_SETTLE_MS, None) };
                 }
                 Some(LRESULT(0))
             }
@@ -1064,9 +1088,8 @@ impl App {
                         unsafe {
                             let _ = KillTimer(self.hwnd, TIMER_DESKTOP);
                         }
-                        for c in self.skins.iter().filter(|c| c.desktop_in_front() && !c.moving()) {
-                            c.place();
-                        }
+                        // Ticking settles each skin and arms the desktop watch.
+                        self.clock_tick(false);
                     }
                     TIMER_HOTKEY_RETRY => {
                         if self.launcher.is_some() {
@@ -1075,8 +1098,11 @@ impl App {
                     }
                     TIMER_MIC_RETRY => self.register_mic_hotkeys(),
                     TIMER_TRIM => unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_TRIM);
                         trim_working_set();
+                        if !release_free_heap() {
+                            crate::warn!("could not release free heap memory");
+                        }
+                        SetTimer(self.hwnd, TIMER_TRIM, HEAP_RELEASE_MS, None);
                     },
                     _ => {}
                 }
@@ -1105,6 +1131,7 @@ impl App {
                 if let Some(bar) = self.topbar.as_mut() {
                     bar.explorer_restarted();
                 }
+                crate::taskbar::flyout::explorer_restarted(&self.cfg);
                 if let Some(t) = self.taskbar.as_mut() {
                     if t.explorer_restarted() {
                         // Give the new taskbar a moment to build its XAML tree.
@@ -1206,6 +1233,24 @@ fn memory_mb() -> f32 {
     bytes as f32 / (1024.0 * 1024.0)
 }
 
+/// Keeps Windows from running Lumen in efficiency mode. Its windows are small overlays, so Windows may
+/// otherwise give it slow cores and coarse timers while other programs load the machine.
+pub fn refuse_power_throttling() -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        // Controlled and clear: both kinds of throttling are off.
+        StateMask: 0,
+    };
+    unsafe {
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, std::ptr::from_ref(&state).cast(), std::mem::size_of_val(&state) as u32).is_ok()
+    }
+}
+
 /// Working set Lumen keeps resident. Emptying it (or Windows trimming it under memory pressure)
 /// sends the island and notification code to disk, so the next open stalls for seconds.
 const PINNED_WS_MIN: usize = 50 << 20;
@@ -1216,6 +1261,25 @@ pub fn pin_working_set() -> bool {
     use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MIN_ENABLE};
     use windows::Win32::System::Threading::GetCurrentProcess;
     unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), PINNED_WS_MIN, PINNED_WS_MAX, QUOTA_LIMITS_HARDWS_MIN_ENABLE).is_ok() }
+}
+
+/// How often free heap pages go back to Windows, so a burst of work does not stay allocated.
+const HEAP_RELEASE_MS: u32 = 120_000;
+
+/// Decommits what every heap holds but no longer uses. Memory in use is not touched or paged out.
+fn release_free_heap() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    /// `HEAP_OPTIMIZE_RESOURCES_INFORMATION`, version 1.
+    #[repr(C)]
+    struct Request {
+        version: u32,
+        flags: u32,
+    }
+    let request = Request { version: 1, flags: 0 };
+    unsafe {
+        HeapSetInformation(HANDLE::default(), HeapOptimizeResources, Some(std::ptr::from_ref(&request).cast()), std::mem::size_of::<Request>()).is_ok()
+    }
 }
 
 unsafe fn trim_working_set() {
@@ -1325,6 +1389,14 @@ mod tests {
     }
 
     #[test]
+    fn free_heap_memory_can_be_handed_back() {
+        let block = std::hint::black_box(vec![1u8; 1 << 20]);
+        drop(block);
+        assert!(super::release_free_heap(), "HeapSetInformation failed");
+        assert!(super::refuse_power_throttling(), "SetProcessInformation failed");
+    }
+
+    #[test]
     fn memory_figure_follows_lumens_own_memory() {
         let before = super::memory_mb();
         assert!(before > 0.0);
@@ -1340,5 +1412,17 @@ mod tests {
             let calls = src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(concat!("Empty", "WorkingSet("))).count();
             assert_eq!(calls, 0, "{name} empties the working set; overlays page in from disk after that");
         }
+    }
+}
+
+#[cfg(test)]
+mod desktop_watch_tests {
+    use super::{watch_delay, DESKTOP_WATCH_MS};
+
+    #[test]
+    fn skins_are_watched_only_while_the_desktop_is_in_front() {
+        assert_eq!(watch_delay(30_000, true), DESKTOP_WATCH_MS);
+        assert_eq!(watch_delay(200, true), 200);
+        assert_eq!(watch_delay(30_000, false), 30_000);
     }
 }

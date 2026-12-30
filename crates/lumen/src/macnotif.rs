@@ -24,6 +24,8 @@ use crate::launcher::shell;
 use crate::rainmeter::skin::{Item, Rgba, Scene, TextStyle};
 
 /// Card height and layout constants, in 96-DPI pixels.
+/// A frame slower than this is logged with where the time went.
+const SLOW_FRAME_MS: u128 = 40;
 const CARD_H: f32 = 90.0;
 /// Message lines a card can show; each one past the second makes the card taller.
 const MAX_LINES: usize = 5;
@@ -494,9 +496,6 @@ impl MacNotif {
             self.dirty = false;
             let t0 = Instant::now();
             self.render();
-            if t0.elapsed().as_millis() > 40 {
-                crate::warn!("macnotif frame took {} ms", t0.elapsed().as_millis());
-            }
             // A slow first draw (loading an app icon) must not eat the slide-in.
             if t0.elapsed().as_millis() > 50 {
                 self.last = Instant::now();
@@ -685,7 +684,9 @@ impl MacNotif {
     }
 
     fn render(&mut self) {
+        let started = Instant::now();
         let mut scene = self.build();
+        let built = started.elapsed();
         let scale = self.scale;
         let wa = work_area(HMONITOR(self.mon as _));
         let (w, h) = crate::gfx::physical_size(&scene, scale);
@@ -707,6 +708,7 @@ impl MacNotif {
                 scene = self.build();
             }
         }
+        let captured = started.elapsed() - built;
         match self.surface.present(self.hwnd, &mut self.fonts, &scene, scale, POINT { x, y }, 255) {
             Ok(()) => {
                 if !self.shown {
@@ -719,9 +721,17 @@ impl MacNotif {
             }
             Err(e) => crate::error!("notification render failed: {e}"),
         }
+        let total = started.elapsed();
+        if total.as_millis() > SLOW_FRAME_MS {
+            crate::warn!(
+                "macnotif frame took {} ms (layout {}, backdrop {}, drawing {})",
+                total.as_millis(), built.as_millis(), captured.as_millis(), (total - built - captured).as_millis()
+            );
+        }
     }
 
     fn hide(&mut self) {
+        self.surface.release();
         self.bd_stale = true;
         self.scene_floor = 0.0;
         if self.shown {
@@ -836,7 +846,7 @@ fn tile_color(app: &str) -> Rgba {
 }
 
 /// Grabs the screen rect (x, y, w, h in pixels), shrinks it by the blur radius, blurs and saturates it.
-fn capture_backdrop(k: (i32, i32, u32, u32, u32, u32), scale: f32) -> Option<Backdrop> {
+pub(crate) fn capture_backdrop(k: (i32, i32, u32, u32, u32, u32), scale: f32) -> Option<Backdrop> {
     let (x, y, w, h, blur, sat) = k;
     let d = (blur as f32 * scale / 2.45).max(2.0);
     let (sw, sh) = (((w as f32 / d) as i32).max(1), ((h as f32 / d) as i32).max(1));
@@ -1014,7 +1024,7 @@ unsafe fn create_window() -> Result<HWND> {
     let hwnd = CreateWindowExW(ex, w!("LumenMacNotif"), w!("Lumen Notifications"), WS_POPUP, 0, 0, 1, 1, None, None, instance, None)?;
     // Vsync pacer: SetTimer is coarse (15-31 ms), so wake the UI thread once per refresh while animating.
     let h = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    if let Err(e) = std::thread::Builder::new().name("lumen-notif-frames".into()).spawn(move || {
         let hw = HWND(h as *mut _);
         PACER.run(
             || unsafe {
@@ -1023,7 +1033,9 @@ unsafe fn create_window() -> Result<HWND> {
             || unsafe { IsWindow(hw).as_bool() },
             || unsafe { PostMessageW(hw, WM_FRAME, WPARAM(0), LPARAM(0)).is_ok() },
         )
-    });
+    }) {
+        crate::warn!("macnotif: could not start the frame pacer ({e}); animations run on the timer");
+    }
     Ok(hwnd)
 }
 

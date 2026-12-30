@@ -15,6 +15,7 @@ pub(super) enum DockSlider {
     Opacity,
     Radius,
     EdgeGap,
+    StackFiles,
     Hue,
     Light,
 }
@@ -32,6 +33,7 @@ impl DockSlider {
             Self::Opacity | Self::Light => (0, 100, 1),
             Self::Radius => (0, 40, 1),
             Self::EdgeGap => (0, 48, 1),
+            Self::StackFiles => (1, crate::dock::config::MOST_STACK_FILES, 1),
             Self::Hue => (0, 360, 1),
         }
     }
@@ -48,6 +50,7 @@ impl DockSlider {
             Self::Opacity => &mut c.opacity,
             Self::Radius => &mut c.radius,
             Self::EdgeGap => &mut c.edge_gap,
+            Self::StackFiles => &mut c.stack_files,
             Self::Hue | Self::Light => return None,
         })
     }
@@ -80,6 +83,7 @@ impl DockSlider {
             Self::Magnification | Self::Spread | Self::Speed | Self::Opacity | Self::Light => format!("{v}%"),
             Self::HideDelay | Self::EffectMs => format!("{v} ms"),
             Self::Size | Self::Radius | Self::EdgeGap => format!("{v} px"),
+            Self::StackFiles => v.to_string(),
             Self::Hue => format!("{v}°"),
         }
     }
@@ -91,6 +95,7 @@ fn switch<'a>(c: &'a mut DockConfig, id: &str) -> Option<&'a mut bool> {
         "magnify" => &mut c.magnify,
         "reserve" => &mut c.reserve_space,
         "into_icon" => &mut c.minimize_into_icon,
+        "hover_previews" => &mut c.hover_previews,
         "click_minimizes" => &mut c.click_minimizes,
         "running" => &mut c.show_running,
         "dots" => &mut c.indicators,
@@ -101,6 +106,7 @@ fn switch<'a>(c: &'a mut DockConfig, id: &str) -> Option<&'a mut bool> {
         "search" => &mut c.search,
         "tray" => &mut c.tray,
         "bin" => &mut c.recycle_bin,
+        "downloads" => &mut c.downloads,
         "clock" => &mut c.clock,
         "blur" => &mut c.blur,
         "taskbar" => &mut c.hide_taskbar,
@@ -171,6 +177,8 @@ impl Settings {
         y = self.section("Built-in icons", y);
         y = self.dock_switch(y, "Start", "Opens the Start menu", "start");
         y = self.dock_switch(y, "Search", "Opens Lumen's launcher, or Windows Search when that is off", "search");
+        y = self.dock_switch(y, "Downloads", "Click it for your newest downloads", "downloads");
+        y = self.dock_slider(y, "Files shown", "Newest first, for Downloads and any folder in the Dock", DockSlider::StackFiles);
         y = self.dock_switch(y, "System tray", "Opens the hidden tray icons right at the Dock", "tray");
         y = self.dock_switch(y, "Recycle Bin", "Drop files on it to delete them", "bin");
         y = self.dock_switch(y, "Clock", "Time and date at the end of the Dock", "clock");
@@ -193,6 +201,7 @@ impl Settings {
             y = self.dock_slider(y, "Effect length", "Shorter is snappier", DockSlider::EffectMs);
         }
         y = self.toggle_card(y, "Show minimized windows in the Dock", "Each gets its own preview, as on a Mac. Off: it stays in the app's icon", !d.minimize_into_icon, Hit::DockSwitch("into_icon"));
+        y = self.dock_switch(y, "Window previews on hover", "Rest the mouse on a running app to see its windows. Click one to open it", "hover_previews");
         y = self.dock_switch(y, "Click to minimize", "Clicking the app in front puts its windows away", "click_minimizes");
         self.dock_switch(y, "Bounce", "Icons jump while their app starts", "bounce")
     }
@@ -214,7 +223,7 @@ impl Settings {
 mod tests {
     use super::*;
 
-    const ALL: [DockSlider; 11] = [
+    const ALL: [DockSlider; 12] = [
         DockSlider::Size,
         DockSlider::Magnification,
         DockSlider::Spread,
@@ -224,6 +233,7 @@ mod tests {
         DockSlider::Opacity,
         DockSlider::Radius,
         DockSlider::EdgeGap,
+        DockSlider::StackFiles,
         DockSlider::Hue,
         DockSlider::Light,
     ];

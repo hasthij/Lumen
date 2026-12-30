@@ -13,6 +13,7 @@ mod dock;
 mod fullscreen;
 mod gfx;
 mod gridview;
+mod guard;
 mod movebar;
 mod icon;
 mod island;
@@ -24,6 +25,7 @@ mod look;
 mod pacer;
 mod rainmeter;
 mod settings;
+mod sliver;
 mod taskbar;
 mod theme;
 mod topbar;
@@ -44,6 +46,32 @@ fn main() {
     unsafe {
         // The shell APIs used for icons, launching and Explorer need an STA thread.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    // The app index asks a second copy of Lumen for the app list (see `launcher::apps::scan`).
+    if args.iter().any(|a| a == launcher::apps::SCAN_ARG) {
+        std::process::exit(i32::from(launcher::apps::print_scan().is_err()));
+    }
+
+    // Icons are loaded by a second copy of Lumen (see `launcher::icon_helper`).
+    if args.iter().any(|a| a == launcher::icon_helper::HELPER_ARG) {
+        std::process::exit(i32::from(launcher::icon_helper::run_helper().is_err()));
+    }
+
+    // A notification sound is played by a second copy of Lumen (see `winnotif::chime`).
+    if args.iter().any(|a| a == winnotif::CHIME_ARG) {
+        std::process::exit(i32::from(!winnotif::play_chime()));
+    }
+
+    // A second copy of Lumen puts the taskbar back if the first one dies (see `guard`).
+    if args.iter().any(|a| a == guard::ARG) {
+        std::process::exit(match guard::run(&args) {
+            Ok(()) => 0,
+            Err(e) => {
+                error!("taskbar guard: {e}");
+                1
+            }
+        });
     }
 
     // Test helpers: render to a file or print results, then exit.

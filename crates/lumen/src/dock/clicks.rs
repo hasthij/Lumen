@@ -58,6 +58,8 @@ pub enum FilesTarget {
 
 /// How much longer the effect takes with Shift held.
 const SLOW_MOTION: f32 = 5.0;
+/// A window effect that takes longer than this to appear is worth a line in the log.
+const SLOW_START: std::time::Duration = std::time::Duration::from_millis(32);
 
 /// How long an icon is held before its menu opens.
 const HOLD_MS: u32 = 500;
@@ -106,7 +108,7 @@ pub(super) fn to_hide(wins: &[Win], entry: &Entry, front: Option<isize>, all: bo
 }
 
 impl Stage {
-    fn pointer(&self) -> (POINT, f32, f32) {
+    pub fn pointer(&self) -> (POINT, f32, f32) {
         let mut at = POINT::default();
         // Fails only while the secure desktop is up, and then there are no clicks either.
         let _ = unsafe { GetCursorPos(&mut at) };
@@ -129,6 +131,7 @@ impl Stage {
     // ---- Buttons ---------------------------------------------------------------------------
 
     pub fn down(&mut self, button: Button) {
+        self.peek_close();
         if self.press.is_some() {
             return;
         }
@@ -190,7 +193,7 @@ impl Stage {
         let Some(entry) = self.entry_of(key) else { return };
         let path = match entry.kind {
             Kind::App => entry.app.exe,
-            Kind::File => entry.app.target,
+            Kind::File | Kind::Downloads => entry.app.target,
             _ => return self.click(key, false),
         };
         // Nothing to show for an app known only by its Store id, or living in the frame host.
@@ -243,7 +246,7 @@ impl Stage {
             Kind::Search => self.shared.send(Out::Launcher),
             Kind::App if new_instance => self.launch(&entry),
             Kind::App => self.app_clicked(&entry),
-            Kind::File => {
+            Kind::File | Kind::Downloads => {
                 if !self.open_stack(&entry.key, &entry.app.target) {
                     apps::open(&entry.app.target, "");
                 }
@@ -331,22 +334,13 @@ impl Stage {
     }
 
     fn minimize_window(&mut self, hwnd: isize) {
-        if self.overlay.turn(hwnd, false) || self.fly_in(hwnd, true) {
+        if self.overlay.turn(hwnd, false) || self.fly_in(hwnd) {
             return;
         }
         apps::minimize(hwnd);
     }
 
-    /// Another program, or the window's own button, minimized it.
-    pub fn minimized(&mut self, hwnd: isize) {
-        let known = self.wins.iter().any(|w| w.hwnd == hwnd);
-        // Programs that go to the tray minimize first and hide then.
-        if known && !self.overlay.running(hwnd) && apps::is_visible(hwnd) {
-            self.fly_in(hwnd, false);
-        }
-    }
-
-    fn fly_in(&mut self, hwnd: isize, by_us: bool) -> bool {
+    fn fly_in(&mut self, hwnd: isize) -> bool {
         if !self.effect_on(hwnd) {
             return false;
         }
@@ -358,8 +352,15 @@ impl Stage {
             self.rebuild();
         }
         let Some(scene) = self.scene(hwnd) else { return false };
-        match self.overlay.minimize(hwnd, scene, by_us) {
-            Ok(()) => true,
+        let asked = std::time::Instant::now();
+        match self.overlay.minimize(hwnd, scene) {
+            Ok(()) => {
+                // Seen as a gap between the window going and its picture moving.
+                if asked.elapsed() > SLOW_START {
+                    crate::warn!("dock window effect took {} ms to start", asked.elapsed().as_millis());
+                }
+                true
+            }
             Err(e) => {
                 crate::warn!("window is minimized without its effect: {e}");
                 false
@@ -506,7 +507,7 @@ impl Stage {
         match e.kind {
             Kind::Bin => FilesTarget::Bin,
             Kind::App if (EDGE_PART..=1.0 - EDGE_PART).contains(&part) => FilesTarget::Open(e.key.clone()),
-            Kind::File if (EDGE_PART..=1.0 - EDGE_PART).contains(&part) && std::path::Path::new(&e.app.target).is_dir() => FilesTarget::Into(e.app.target.clone()),
+            Kind::File | Kind::Downloads if (EDGE_PART..=1.0 - EDGE_PART).contains(&part) && std::path::Path::new(&e.app.target).is_dir() => FilesTarget::Into(e.app.target.clone()),
             _ => FilesTarget::Keep(if part < 0.5 { i } else { i + 1 }),
         }
     }
@@ -618,6 +619,8 @@ fn keep_in(cfg: &mut DockConfig, entries: &[Entry], path: String, slot: usize, a
             relocate(&mut cfg.pinned, None, a, Some(to));
             true
         }
+        // Dragging the folder in is another way to switch its icon on.
+        None if super::config::is_downloads(&path) => !std::mem::replace(&mut cfg.downloads, true),
         None if cfg.files.iter().any(|f| f.eq_ignore_ascii_case(&path)) => false,
         None => {
             cfg.files.push(path);

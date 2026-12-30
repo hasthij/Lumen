@@ -4,16 +4,24 @@
 //! Banners are muted globally (`ToastEnabled = 0`); Windows still records the toasts, so they can
 //! be read. The original value is kept in a small file so it comes back, even after a crash.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_NODEFAULT, SND_SYNC};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::*;
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_APP};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, FindWindowW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, ShowWindow,
+    EVENT_OBJECT_SHOW, MSG, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, SW_HIDE, WINEVENT_OUTOFCONTEXT, WM_APP,
+};
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
 
@@ -25,29 +33,85 @@ pub const WM_NOTE: u32 = WM_APP + 0x32;
 static QUEUE: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
 static BLOCK: AtomicBool = AtomicBool::new(false);
 
-/// How long after a toast the banner hider keeps its fast poll.
-const HIDER_BURST: Duration = Duration::from_secs(4);
+/// How often the hider looks on its own: for a banner window that does not exist yet, and in case a
+/// show event was missed. The show hook is what reacts in time.
+const HIDER_POLL: Duration = Duration::from_millis(100);
+/// The hider's pace while Windows' banners are left alone.
+const HIDER_REST: Duration = Duration::from_millis(500);
+/// How often toasts are asked for while Lumen shows them, as Windows gives unpackaged apps no event.
+/// Each ask is a call into the notification service, so it is not made more often than a toast needs.
+const TOAST_POLL_MS: u64 = 250;
 
-/// Hider poll interval: tight just after a toast arrives, relaxed otherwise.
-/// Without toast events nothing announces a toast before its banner shows, so stay fast.
-fn hider_sleep(since_activity: Duration, events: bool) -> Duration {
-    Duration::from_millis(if !events || since_activity < HIDER_BURST { 6 } else { 40 })
+thread_local! {
+    /// The banner window the show hook watches. The hook runs on the thread that installed it.
+    static BANNER: Cell<isize> = const { Cell::new(0) };
 }
 
-/// True once the listener's toast-event registration succeeded.
-static EVENTS: AtomicBool = AtomicBool::new(false);
-
-static ACTIVITY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
-/// Marks "a toast just arrived" for the hider thread.
-fn note_activity() {
-    *ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+unsafe fn hide_if_shown(window: HWND) {
+    if IsWindowVisible(window).as_bool() {
+        let _ = ShowWindow(window, SW_HIDE);
+    }
 }
 
-fn last_activity() -> std::time::Instant {
-    // Before any toast the hider is relaxed: report an instant far enough back.
-    let now = std::time::Instant::now();
-    ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| now.checked_sub(HIDER_BURST * 2).unwrap_or(now))
+unsafe extern "system" fn on_shown(_: HWINEVENTHOOK, _: u32, window: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object == OBJID_WINDOW.0 && window.0 as isize == BANNER.get() {
+        hide_if_shown(window);
+    }
+}
+
+/// Has `on_shown` called when `window` is shown. Only its own process is listened to.
+unsafe fn watch(window: HWND) -> Option<HWINEVENTHOOK> {
+    let mut pid = 0;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    BANNER.set(window.0 as isize);
+    let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_shown), pid, 0, WINEVENT_OUTOFCONTEXT);
+    (!hook.is_invalid()).then_some(hook)
+}
+
+/// Sleeps up to `wait`, running the hook whenever an event arrives meanwhile.
+unsafe fn wait_for_events(wait: Duration) {
+    MsgWaitForMultipleObjects(None, false, wait.as_millis() as u32, QS_ALLINPUT);
+    let mut message = MSG::default();
+    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+        DispatchMessageW(&message);
+    }
+}
+
+unsafe fn unwatch(hook: &mut Option<HWINEVENTHOOK>) {
+    if let Some(hook) = hook.take() {
+        if !UnhookWinEvent(hook).as_bool() {
+            crate::warn!("notifications: could not remove the banner hook");
+        }
+    }
+}
+
+/// Keeps Windows' own banner hidden while blocking is on, until `owner` is gone. The banner is one
+/// long-lived CoreWindow titled "New notification" that the shell shows again for each toast.
+unsafe fn hide_banners(owner: HWND) {
+    let mut banner = HWND::default();
+    let mut hook = None;
+    while IsWindow(owner).as_bool() {
+        let blocking = BLOCK.load(Ordering::Relaxed);
+        wait_for_events(if blocking { HIDER_POLL } else { HIDER_REST });
+        if !blocking {
+            unwatch(&mut hook);
+            banner = HWND::default();
+            continue;
+        }
+        if !IsWindow(banner).as_bool() {
+            unwatch(&mut hook);
+            banner = FindWindowW(w!("Windows.UI.Core.CoreWindow"), w!("New notification")).unwrap_or_default();
+            if banner.0.is_null() {
+                continue;
+            }
+            hook = watch(banner);
+        }
+        hide_if_shown(banner);
+    }
+    unwatch(&mut hook);
 }
 
 const SETTINGS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
@@ -61,37 +125,11 @@ pub fn start(hwnd: HWND, block: bool) {
     legacy_restore();
     set_blocked(block);
     let h = hwnd.0 as isize;
-    // Windows' own banner is one long-lived CoreWindow titled "New notification". The shell shows it
-    // per toast; keep hiding it while blocking is on (registry switches don't stop it on Win11).
-    std::thread::spawn(move || unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE};
-        let mut cached = HWND::default();
-        let mut tick = 0u32;
-        loop {
-            std::thread::sleep(hider_sleep(last_activity().elapsed(), EVENTS.load(Ordering::Relaxed)));
-            if !IsWindow(HWND(h as *mut _)).as_bool() {
-                break;
-            }
-            if !BLOCK.load(Ordering::Relaxed) {
-                continue;
-            }
-            // Cache the banner window: FindWindowW walks every top-level window, too costly at 6 ms.
-            if !IsWindow(cached).as_bool() {
-                tick += 1;
-                if tick % 8 != 0 {
-                    continue;
-                }
-                cached = FindWindowW(w!("Windows.UI.Core.CoreWindow"), w!("New notification")).unwrap_or_default();
-                if cached.0.is_null() {
-                    continue;
-                }
-            }
-            if IsWindowVisible(cached).as_bool() {
-                let _ = ShowWindow(cached, SW_HIDE);
-            }
-        }
-    });
-    std::thread::spawn(move || unsafe {
+    // Registry switches don't stop Windows' banner on Win11, so it is hidden as it appears.
+    if let Err(e) = std::thread::Builder::new().name("lumen-banners".into()).spawn(move || unsafe { hide_banners(HWND(h as *mut _)) }) {
+        crate::warn!("notifications: could not start the banner hider ({e})");
+    }
+    let listener = std::thread::Builder::new().name("lumen-toasts".into()).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(listener) = UserNotificationListener::Current() else { return };
         let access = listener.RequestAccessAsync().and_then(|o| o.get());
@@ -103,19 +141,17 @@ pub fn start(hwnd: HWND, block: bool) {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let events = listener
             .NotificationChanged(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-                note_activity();
                 let _ = tx.send(());
                 Ok(())
             }))
             .is_ok();
-        EVENTS.store(events, Ordering::Relaxed);
         let mut seen: HashSet<u32> = HashSet::new();
         let mut first = true;
         // Removal is delayed so Windows' own notification sound plays out instead of being clipped.
         let mut pending: Vec<(std::time::Instant, u32)> = Vec::new();
         loop {
             // Event-driven; the timeout is only a safety net (fast while removals are pending).
-            let wait = if !pending.is_empty() { 100 } else if !events { if BLOCK.load(Ordering::Relaxed) { 120 } else { 500 } } else { 2000 };
+            let wait = if !pending.is_empty() { 100 } else if !events { if BLOCK.load(Ordering::Relaxed) { TOAST_POLL_MS } else { 500 } } else { 2000 };
             // A dead channel returns instantly; never let that turn this into a busy loop.
             // Event registration fails for unpackaged apps, so the channel is dead: poll instead.
             if rx.recv_timeout(Duration::from_millis(wait)) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
@@ -142,7 +178,6 @@ pub fn start(hwnd: HWND, block: bool) {
                     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(note);
                     fresh = true;
                 }
-                note_activity();
                 // The banner is hidden by the hider thread; the toast itself is cleared a bit later.
                 if BLOCK.load(Ordering::Relaxed) {
                     pending.push((std::time::Instant::now() + Duration::from_millis(1800), id));
@@ -163,6 +198,9 @@ pub fn start(hwnd: HWND, block: bool) {
             }
         }
     });
+    if let Err(e) = listener {
+        crate::warn!("notifications: could not start the toast reader ({e})");
+    }
 }
 
 /// Title = first line, body = the middle lines, and a last line after those (Discord's channel,
@@ -193,10 +231,7 @@ fn read(n: &windows::UI::Notifications::UserNotification) -> Option<Notice> {
     // A toast marked silent leaves the sound to the app. Apps that do play their own (chat apps) are
     // left alone; any other silent one gets the Windows notification sound so it is not mute.
     if silent && !SELF_SOUND.iter().any(|a| aumid.to_lowercase().contains(a) || label.to_lowercase().contains(a)) {
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
-        unsafe {
-            let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
-        }
+        chime();
     }
     Some(Notice { app: label, title, text: texts.join(" "), exe, image, ..Default::default() })
 }
@@ -562,6 +597,23 @@ pub fn test_toast(kind: u8) {
         .spawn();
 }
 
+/// Runs this program as the player of the notification sound.
+pub(crate) const CHIME_ARG: &str = "--chime";
+
+/// Plays the sound in a second copy of Lumen: the audio libraries it loads never leave a process.
+fn chime() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let player = std::env::current_exe().and_then(|exe| Command::new(exe).arg(CHIME_ARG).creation_flags(CREATE_NO_WINDOW).spawn());
+    if let Err(e) = player {
+        crate::warn!("the notification sound did not play: {e}");
+    }
+}
+
+/// The player's whole life: returns once the sound has finished.
+pub(crate) fn play_chime() -> bool {
+    unsafe { PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_SYNC | SND_NODEFAULT) }.as_bool()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,10 +627,24 @@ mod tests {
     }
 
     #[test]
-    fn hider_is_fast_only_just_after_a_toast() {
-        assert_eq!(hider_sleep(Duration::ZERO, true), Duration::from_millis(6));
-        assert_eq!(hider_sleep(HIDER_BURST, true), Duration::from_millis(40));
-        assert_eq!(hider_sleep(HIDER_BURST, false), Duration::from_millis(6));
+    fn banner_is_hidden_as_soon_as_it_is_shown() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+        unsafe {
+            // Off screen and empty: nothing is seen.
+            let window = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("lumen test banner"), WS_POPUP, -32000, -32000, 0, 0, None, None, None, None).unwrap();
+            let mut hook = watch(window);
+            assert!(hook.is_some(), "no hook");
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            for _ in 0..20 {
+                if !IsWindowVisible(window).as_bool() {
+                    break;
+                }
+                wait_for_events(Duration::from_millis(50));
+            }
+            assert!(!IsWindowVisible(window).as_bool(), "banner stayed up");
+            unwatch(&mut hook);
+            let _ = DestroyWindow(window);
+        }
     }
 
     #[test]
