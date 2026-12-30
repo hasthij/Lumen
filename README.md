@@ -40,6 +40,10 @@ Crates:
 
 Useful switches: `--settings`, `--launcher`, `--restore`, `--uninstall`. The `dev-logs` cargo feature writes logs to a repo folder.
 
+## Programs run as administrator
+
+Windows does not let Lumen minimize or close them itself, so closing one asks for administrator each time. To avoid that, build from source and run `scripts\install-reach.ps1` once. It installs a small helper (`lumen-reach.exe`) under Program Files, signs it with a certificate made and trusted on your PC only, and deletes the private key. Any program running as you can then ask the helper to minimize or close administrator windows. Force Quit still asks. Remove it with `-Uninstall`.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

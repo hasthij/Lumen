@@ -13,7 +13,8 @@ mod open;
 mod privacy;
 mod status;
 
-pub(crate) use backdrop::{behind, patch};
+pub(crate) use backdrop::{behind, patch, under, Watch};
+use crate::reach_verb::Verb;
 use dropdown::Key;
 
 use windows::core::{w, Result, HSTRING};
@@ -532,8 +533,14 @@ impl TopBar {
         match act {
             Act::Keys([VK_LWIN]) => crate::dock::press_win(None),
             Act::Keys(keys) => crate::dock::press_keys(keys),
+            Act::Minimize if crate::reach::out_of_reach(self.front) => crate::reach::show(self.front, Verb::Minimize),
             Act::Minimize => tell(SC_MINIMIZE),
+            Act::Zoom if crate::reach::out_of_reach(self.front) => {
+                let verb = if unsafe { IsZoomed(self.front) }.as_bool() { Verb::Restore } else { Verb::Maximize };
+                crate::reach::show(self.front, verb);
+            }
             Act::Zoom => tell(if unsafe { IsZoomed(self.front) }.as_bool() { SC_RESTORE } else { SC_MAXIMIZE }),
+            Act::Close if crate::reach::out_of_reach(self.front) => crate::reach::close(self.front),
             Act::Close => tell(SC_CLOSE),
             Act::QuitApp => quit_app(self.front),
             Act::Activate(id) => open::activate(id),
@@ -688,10 +695,12 @@ fn quit_app(front: HWND) {
             crate::warn!("the app's other windows could not be listed: {e}");
         }
     }
+    // Without the helper, one prompt is enough: ending the program closes all its windows.
+    if crate::reach::out_of_reach(front) && !crate::reach::has_helper() {
+        return crate::reach::close(front);
+    }
     for window in windows.1 {
-        if let Err(e) = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
-            crate::warn!("a window could not be asked to close: {e}");
-        }
+        crate::reach::close(window);
     }
 }
 

@@ -6,7 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_TIMEOUT, WPARAM};
@@ -45,8 +45,11 @@ pub enum Event {
     /// A window opened, closed, came to the front or changed its title.
     Windows,
     Flash(isize),
-    Minimized,
+    Minimized(isize),
     Restored(isize),
+    /// The main mouse button went down or came up, anywhere on the screen.
+    PressedAnywhere,
+    ReleasedAnywhere,
     /// Another window finished moving, or a different one is in front.
     Moved,
     /// Files are being dragged over the Dock.
@@ -79,6 +82,8 @@ pub const TIMER_KEYBOARD: usize = 10;
 pub const TIMER_PEEK: usize = 11;
 /// The mouse left the app and its pane.
 pub const TIMER_PEEK_CLOSE: usize = 12;
+/// The minimize button was let go of and no window has gone.
+pub const TIMER_DISARM: usize = 13;
 pub const COVER_MS: u32 = 200;
 const DESKTOP_DELAY_MS: u32 = 400;
 const TASKBAR_DELAY_MS: u32 = 1500;
@@ -132,26 +137,38 @@ pub fn pump() {
 /// Sleeps until something happens and handles it, or until `limit` has passed. False when
 /// waiting is no longer possible.
 pub fn wait(limit: Option<Duration>) -> bool {
-    unsafe {
-        if let Some(limit) = limit {
-            // Rounded up, so the caller does not wake just short of its time and sleep again.
-            let ms = u32::try_from(limit.as_millis() + 1).unwrap_or(u32::MAX - 1);
-            let woke = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if woke == WAIT_TIMEOUT {
-                return true;
+    let until = limit.map(|limit| Instant::now() + limit);
+    loop {
+        unsafe {
+            if let Some(until) = until {
+                // Rounded up, so the caller does not wake just short of its time and sleep again.
+                let left = until.saturating_duration_since(Instant::now());
+                let ms = u32::try_from(left.as_millis() + 1).unwrap_or(u32::MAX - 1);
+                let woke = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if woke == WAIT_TIMEOUT {
+                    return true;
+                }
+                if woke == WAIT_FAILED {
+                    return false;
+                }
             }
-            if woke == WAIT_FAILED {
+            let mut msg = MSG::default();
+            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 return false;
             }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if is_news(msg.message, EVENTS.with_borrow(|q| !q.is_empty())) {
+                return true;
+            }
         }
-        let mut msg = MSG::default();
-        if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-            return false;
-        }
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-        true
     }
+}
+
+/// Raw input arrives with every move of the mouse anywhere, which is no reason to draw unless
+/// it left something to handle.
+fn is_news(message: u32, queued: bool) -> bool {
+    message != WM_INPUT || queued
 }
 
 unsafe fn create(class: PCWSTR, proc: WNDPROC, ex: WINDOW_EX_STYLE, owner: HWND) -> Result<HWND> {
@@ -295,6 +312,15 @@ unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             LRESULT(1)
         }
+        WM_INPUT => {
+            match super::caption::main_button(lp) {
+                Some(true) => push(Event::PressedAnywhere),
+                Some(false) => push(Event::ReleasedAnywhere),
+                None => {}
+            }
+            // Windows cleans up after the message here.
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_TIMER => note(Event::Timer(wp.0)),
         WM_HOTKEY => note(Event::Hotkey(wp.0)),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
@@ -396,7 +422,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
     let id = hwnd.0 as isize;
     match event {
         EVENT_OBJECT_SHOW => system::shown(hwnd),
-        EVENT_SYSTEM_MINIMIZESTART => push(Event::Minimized),
+        EVENT_SYSTEM_MINIMIZESTART => push(Event::Minimized(id)),
         EVENT_SYSTEM_MINIMIZEEND => push(Event::Restored(id)),
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND => push(Event::Moved),
         _ => {}
@@ -405,6 +431,13 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mouse_movement_alone_does_not_wake_the_dock() {
+        assert!(!super::is_news(super::WM_INPUT, false));
+        assert!(super::is_news(super::WM_INPUT, true));
+        assert!(super::is_news(super::WM_TIMER, false));
+    }
+
     use super::*;
 
     #[test]

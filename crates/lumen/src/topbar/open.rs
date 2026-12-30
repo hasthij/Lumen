@@ -1,7 +1,8 @@
 //! The open windows, as the Window menu lists them.
 
+use crate::reach_verb::Verb;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsIconic, SetForegroundWindow, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsIconic, SetForegroundWindow};
 
 use super::menus::OpenWindow;
 
@@ -34,8 +35,8 @@ pub fn list(front: HWND) -> Vec<OpenWindow> {
 pub fn activate(id: isize) {
     let window = HWND(id as *mut _);
     unsafe {
-        if IsIconic(window).as_bool() && !ShowWindowAsync(window, SW_RESTORE).as_bool() {
-            crate::warn!("the window could not be restored");
+        if IsIconic(window).as_bool() {
+            crate::reach::show(window, Verb::Restore);
         }
         if !SetForegroundWindow(window).as_bool() {
             crate::launcher::shell::switch_to(window);
@@ -45,13 +46,12 @@ pub fn activate(id: isize) {
 
 pub fn minimize_all() {
     for window in handles() {
-        // The result only says whether it was visible before.
-        let _ = unsafe { ShowWindowAsync(window, SW_MINIMIZE) };
+        crate::reach::show(window, Verb::Minimize);
     }
 }
 
 pub fn show_all() {
     for window in handles().into_iter().filter(|&w| unsafe { IsIconic(w) }.as_bool()) {
-        let _ = unsafe { ShowWindowAsync(window, SW_RESTORE) };
+        crate::reach::show(window, Verb::Restore);
     }
 }

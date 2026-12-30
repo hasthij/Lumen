@@ -53,7 +53,7 @@ const REFRESH_LOOKS: u32 = 10;
 
 /// Says when the picture no longer matches what is behind the bar.
 #[derive(Default)]
-pub(super) struct Watch {
+pub(crate) struct Watch {
     /// What lay under the bar at the last look; `None` once the picture is out of date anyway.
     seen: Option<u64>,
     settling: u32,
@@ -110,7 +110,7 @@ unsafe extern "system" fn add_window(hwnd: HWND, lp: LPARAM) -> BOOL {
 }
 
 /// A mark for the windows lying under `strip` and the one in front; it changes when they do.
-pub(super) fn under(strip: RECT) -> u64 {
+pub(crate) fn under(strip: RECT) -> u64 {
     let mut under = Under { strip, hash: DefaultHasher::new() };
     unsafe {
         (GetForegroundWindow().0 as isize).hash(&mut under.hash);

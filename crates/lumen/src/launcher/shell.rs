@@ -1,7 +1,7 @@
 //! Carrying out result actions, plus small shell helpers shared by plugins.
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -27,7 +27,10 @@ pub fn run(action: &Action, owner: HWND) -> bool {
         Action::Copy(text) => copy(owner, text),
         Action::Terminal(dir) => terminal(dir),
         Action::SwitchTo(h) => switch_to(hwnd_of(*h)),
-        Action::CloseWindow(h) => unsafe { PostMessageW(hwnd_of(*h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() },
+        Action::CloseWindow(h) => {
+            crate::reach::close(hwnd_of(*h));
+            true
+        }
         Action::System(cmd) => system(*cmd),
         Action::RegistryOpen(key) => open_regedit(key),
     }
@@ -121,7 +124,13 @@ pub fn switch_to(hwnd: HWND) -> bool {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        SetForegroundWindow(hwnd).as_bool()
+        if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        // Refused while another program holds the focus (a drag), and for programs running as
+        // administrator, which also ignore ShowWindow. This one reaches them.
+        SwitchToThisWindow(hwnd, true);
+        GetForegroundWindow() == hwnd || !IsIconic(hwnd).as_bool()
     }
 }
 

@@ -113,6 +113,8 @@ pub struct Overlay {
     run: Option<Run>,
     /// Where windows were when they were last seen open.
     places: HashMap<isize, Place>,
+    /// A window whose minimize button is held: its own animation is off.
+    armed: Option<isize>,
 }
 
 impl Overlay {
@@ -161,6 +163,40 @@ impl Overlay {
         }
         run.mute();
         apps::minimize(hwnd);
+        self.run = Some(run);
+        Ok(())
+    }
+
+    /// Turns a window's own animation off ahead of a minimize that may come.
+    pub fn arm(&mut self, hwnd: isize) {
+        self.disarm();
+        // An effect still ending for this window would give it its animation back afterwards.
+        if self.run.as_ref().is_some_and(|r| r.hwnd == hwnd) {
+            self.close();
+        }
+        self.note(hwnd);
+        // A window that refuses would be animated twice, by Windows and by the Dock.
+        self.armed = set_transitions(hwnd, false).then_some(hwnd);
+    }
+
+    pub fn armed(&self) -> Option<isize> {
+        self.armed
+    }
+
+    /// The minimize did not come, or gets no effect.
+    pub fn disarm(&mut self) {
+        if let Some(hwnd) = self.armed.take() {
+            set_transitions(hwnd, true);
+        }
+    }
+
+    /// Flies an armed window in after its own button has minimized it.
+    pub fn follow(&mut self, hwnd: isize, scene: Scene) -> Result<()> {
+        self.close();
+        let mut run = Run::new(hwnd, scene, self.place(hwnd), false)?;
+        run.show()?;
+        // The run gives the window its animation back when it ends.
+        run.muted = self.armed.take() == Some(hwnd);
         self.run = Some(run);
         Ok(())
     }
@@ -217,15 +253,17 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.disarm();
         self.close();
     }
 }
 
-fn set_transitions(hwnd: isize, on: bool) {
+/// False when the window refused.
+fn set_transitions(hwnd: isize, on: bool) -> bool {
     let off = BOOL::from(!on);
     // Windows of programs with more rights refuse; they keep their own animation.
     unsafe {
-        let _ = DwmSetWindowAttribute(apps::hwnd(hwnd), DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, std::mem::size_of::<BOOL>() as u32);
+        DwmSetWindowAttribute(apps::hwnd(hwnd), DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, std::mem::size_of::<BOOL>() as u32).is_ok()
     }
 }
 

@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -199,6 +200,12 @@ const PEEK: f32 = 0.28;
 const ORB_MIN_ALPHA: f32 = 0.42;
 const PEEK_EXT: f32 = 42.0;
 const PEEK_HH: f32 = 21.0;
+// Clock pill, drawn at PILL_SCALE: long side along the docked edge.
+const PILL_EXT: f32 = 34.0;
+const PILL_HH: f32 = 110.0;
+const PILL_SCALE: f32 = 0.84;
+// How often the windows under the pill are checked, to retake its blurred backdrop.
+const PILL_LOOK: Duration = Duration::from_millis(500);
 // Tiles for other media sessions: side by side on the top edge, stacked on the sides.
 const MAX_TILES: usize = 3;
 const TILE_W: f32 = 200.0; // top dock
@@ -641,6 +648,24 @@ fn parse_side(s: &str) -> Side {
         "top" => Side::Top,
         _ => Side::Right,
     }
+}
+
+/// Size of the closed island as (extent from the edge, half length along it).
+fn peek_dims(style: &str) -> (f32, f32) {
+    if style == "orb" { (PEEK_EXT, PEEK_HH) } else { (PILL_EXT * PILL_SCALE, PILL_HH * PILL_SCALE) }
+}
+
+/// "09:23 AM" from a 24-hour clock.
+fn peek_time(hour: u16, minute: u16) -> String {
+    let half = if hour < 12 { "AM" } else { "PM" };
+    format!("{:02}:{minute:02} {half}", (hour + 11) % 12 + 1)
+}
+
+/// "Wed, Dec 30"; `weekday` counts from Sunday = 0, `month` from January = 1.
+fn peek_date(weekday: u16, day: u16, month: u16) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{}, {} {day}", DAYS[usize::from(weekday) % 7], MONTHS[usize::from(month.max(1) - 1) % 12])
 }
 
 fn clock(secs: f64) -> String {
@@ -1447,6 +1472,10 @@ pub struct Island {
     /// When the window was hidden; the surface is freed 30 s later (kept meanwhile so reopening is instant).
     hid_at: Option<Instant>,
     peek_since: Instant,
+    /// Minute shown on the clock pill, to repaint when it changes.
+    peek_minute: u16,
+    pill_watch: crate::topbar::Watch,
+    pill_looked: Instant,
     /// The pointer is close enough to the docked edge to be on its way there.
     near: bool,
     hover: Hover,
@@ -1596,6 +1625,9 @@ impl Island {
                 nudge_until: None,
                 hid_at: None,
                 peek_since: now,
+                peek_minute: 0,
+                pill_watch: Default::default(),
+                pill_looked: now,
                 near: false,
                 hover: Hover::None,
                 drag: None,
@@ -1875,6 +1907,7 @@ impl Island {
             self.snap_bmp = None;
             self.glass = None;
             self.bg = None;
+            self.pill_watch.forget();
         }
         if !cfg.mic_controls {
             self.mic = None;
@@ -2468,14 +2501,15 @@ impl Island {
         if v <= 0.0 {
             return (0.0, 0.0, 0.0);
         }
+        let (pe, ph) = peek_dims(&self.cfg.peek);
         if v < PEEK {
             let q = v / PEEK;
-            return (PEEK_EXT * q, PEEK_HH * q, 0.0);
+            return (pe * q, ph * q, 0.0);
         }
         let p = (v - PEEK) / (1.0 - PEEK);
         let k = p.clamp(0.0, 1.0);
         let lerp = |a: f32, b: f32| a + (b - a) * p;
-        (lerp(PEEK_EXT, emax).clamp(0.0, emax), lerp(PEEK_HH, hmax).clamp(0.0, hmax), k)
+        (lerp(pe, emax).clamp(0.0, emax), lerp(ph, hmax).clamp(0.0, hmax), k)
     }
 
     fn bounds(&self, ext: f32, hh: f32) -> (f32, f32, f32, f32) {
@@ -2588,6 +2622,9 @@ impl Island {
         }
         if m != Mode::Hidden {
             self.step_cover(f32::INFINITY); // first paint already has the right colour
+        }
+        if m == Mode::Peek && self.cfg.peek == "clock" {
+            unsafe { self.capture() };
         }
         if m == Mode::Open {
             unsafe { self.capture() };
@@ -2788,6 +2825,22 @@ impl Island {
             return;
         }
         unsafe { self.pointer(now) };
+        if self.mode == Mode::Peek {
+            let minute = unsafe { GetLocalTime() }.wMinute;
+            if minute != self.peek_minute {
+                self.peek_minute = minute;
+                self.dirty = true;
+            }
+            if self.cfg.peek == "clock" && self.shown && now.duration_since(self.pill_looked) >= PILL_LOOK {
+                self.pill_looked = now;
+                let (pe, ph) = peek_dims(&self.cfg.peek);
+                if self.pill_watch.due(crate::topbar::under(self.screen_rect(pe, ph, 0))) {
+                    unsafe { self.capture() };
+                    self.pill_watch.taken();
+                    self.dirty = true;
+                }
+            }
+        }
         let moving = self.step(dt) | self.step_cover(dt);
         self.row_anim = self.step_rows(dt);
         if let Some((id, t, c)) = self.wheel {
@@ -2913,7 +2966,8 @@ impl Island {
                 }
             }
             Mode::Peek => {
-                let on = inside(self.screen_rect(PEEK_EXT, PEEK_HH, 8));
+                let (pe, ph) = peek_dims(&self.cfg.peek);
+                let on = inside(self.screen_rect(pe, ph, 8));
                 // Dragging a window (title bar) to the edge must not open it; file drags still can.
                 let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
                 let moving_win = GetGUIThreadInfo(0, &mut gti).is_ok() && gti.flags.0 & GUI_INMOVESIZE.0 != 0;
@@ -3121,6 +3175,66 @@ impl Island {
         rt.FillRoundedRectangle(&rr(15.0, 10.0, 9.5, 44.0), br);
         rt.FillRoundedRectangle(&rr(15.0, 44.5, 34.0, 9.5), br);
         rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x0 + 44.0 * k, y: y0 + 21.0 * k }, radiusX: 5.25 * k, radiusY: 5.25 * k }, br);
+        Ok(())
+    }
+
+    /// Closed island: time and date (or the mic state) on the blurred backdrop.
+    unsafe fn pill(&mut self, rt: &ID2D1DCRenderTarget, br: &ID2D1SolidColorBrush, ext: f32, hh: f32, a: f32) -> Result<()> {
+        if ext <= 1.0 || a <= 0.0 {
+            return Ok(());
+        }
+        let (tr, tg, tb, ta) = self.tint();
+        let ta = ta.max(ORB_MIN_ALPHA);
+        let (ax, ay) = self.m(0.0, 0.0);
+        let shrink = Matrix3x2 { M11: PILL_SCALE, M12: 0.0, M21: 0.0, M22: PILL_SCALE, M31: ax * (1.0 - PILL_SCALE), M32: ay * (1.0 - PILL_SCALE) };
+        let full = self.geometry(ext / PILL_SCALE, hh / PILL_SCALE, 1.0)?;
+        // The geometry is scaled, not the target, so the backdrop brush stays aligned with the screen.
+        let geo = self.d2d.CreateTransformedGeometry(&full, &shrink)?;
+        let tl = 0.299 * tr + 0.587 * tg + 0.114 * tb;
+        let lum = if let Some(gb) = self.glass(rt, (tr, tg, tb, ta))? {
+            gb.SetOpacity(a);
+            rt.FillGeometry(&geo, &gb, None::<&ID2D1Brush>);
+            tl * ta + self.snap_lum * (1.0 - ta)
+        } else {
+            // Without a backdrop a see-through tint would show the desktop sharp.
+            let ta = if self.cfg.blur > 0 { ta.max(0.85) } else { ta };
+            br.SetColor(&color(tr, tg, tb, ta * a));
+            rt.FillGeometry(&geo, br, None::<&ID2D1Brush>);
+            tl
+        };
+        br.SetColor(&color(1.0, 1.0, 1.0, self.cfg.edge * a));
+        rt.DrawGeometry(&geo, br, 1.0 / self.s, None);
+        let Some(fo) = self.fonts.as_ref() else { return Ok(()) };
+        let ink = if lum > 0.58 { (0.06, 0.06, 0.07) } else { (1.0, 1.0, 1.0) };
+        // Text appears once the pill is nearly its full size.
+        let a = a * ((ext / (PILL_EXT * PILL_SCALE) - 0.6) / 0.4).clamp(0.0, 1.0);
+        let (cx, cy) = self.m(ext / PILL_SCALE / 2.0, 0.0);
+        let text = |s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, alpha: f32| {
+            br.SetColor(&color(ink.0, ink.1, ink.2, a * alpha));
+            let w: Vec<u16> = s.encode_utf16().collect();
+            rt.DrawText(&w, f, &r, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        };
+        let now = GetLocalTime();
+        let mic = self.mic.filter(|&(_, mute)| mute || self.mic_note.is_some());
+        rt.SetTransform(&shrink);
+        if self.side != Side::Top {
+            let time = peek_time(now.wHour, now.wMinute);
+            text(&time[..2], &fo.hdr_c, rect(cx - 15.0, cy - 22.0, 30.0, 20.0), 1.0);
+            text(&time[3..5], &fo.hdr_c, rect(cx - 15.0, cy - 2.0, 30.0, 20.0), 1.0);
+            if let Some((_, mute)) = mic {
+                text(if mute { MIC_OFF } else { MIC_ON }, &fo.icon, rect(cx - 15.0, cy + 24.0, 30.0, 20.0), 1.0);
+            }
+        } else {
+            text(&peek_time(now.wHour, now.wMinute), &fo.small_r, rect(cx - 104.0, cy - 10.0, 98.0, 20.0), 1.0);
+            match mic {
+                Some((v, mute)) => {
+                    text(if mute { MIC_OFF } else { MIC_ON }, &fo.icon, rect(cx + 4.0, cy - 10.0, 20.0, 20.0), 1.0);
+                    text(&format!("{:.0}%", v * 100.0), &fo.small, rect(cx + 28.0, cy - 10.0, 60.0, 20.0), 0.66);
+                }
+                None => text(&peek_date(now.wDayOfWeek, now.wDay, now.wMonth), &fo.small, rect(cx + 4.0, cy - 10.0, 100.0, 20.0), 0.66),
+            }
+        }
+        rt.SetTransform(&Matrix3x2::identity());
         Ok(())
     }
 
@@ -3418,7 +3532,12 @@ impl Island {
         // Peek is the logo orb; the glass panel fades in over it as the island opens.
         let panel = (k / 0.25).clamp(0.0, 1.0);
         if panel < 1.0 {
-            self.orb(rt, &br, (ext / PEEK_EXT).min(1.0), 1.0 - panel)?;
+            if self.cfg.peek == "orb" {
+                self.orb(rt, &br, (ext / PEEK_EXT).min(1.0), 1.0 - panel)?;
+            } else {
+                let (pe, ph) = peek_dims(&self.cfg.peek);
+                self.pill(rt, &br, ext.min(pe), hh.min(ph), 1.0 - panel)?;
+            }
         }
         if panel <= 0.0 {
             return Ok(());
@@ -5944,5 +6063,30 @@ mod rest_tests {
         assert!(rest_ms(true) < rest_ms(false));
         assert!(rest_ms(true) > 16, "16 ms or less starts the frame pacer");
         assert!(rest_ms(false) <= 66, "a pointer crossing to the edge must still be seen at once");
+    }
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use super::*;
+
+    #[test]
+    fn time_uses_a_twelve_hour_clock() {
+        assert_eq!(peek_time(0, 5), "12:05 AM");
+        assert_eq!(peek_time(9, 23), "09:23 AM");
+        assert_eq!(peek_time(12, 0), "12:00 PM");
+        assert_eq!(peek_time(23, 59), "11:59 PM");
+    }
+
+    #[test]
+    fn date_names_weekday_and_month() {
+        assert_eq!(peek_date(3, 30, 12), "Wed, Dec 30");
+        assert_eq!(peek_date(0, 1, 1), "Sun, Jan 1");
+    }
+
+    #[test]
+    fn only_the_orb_keeps_the_round_size() {
+        assert_eq!(peek_dims("orb"), (PEEK_EXT, PEEK_HH));
+        assert_eq!(peek_dims("clock"), (PILL_EXT * PILL_SCALE, PILL_HH * PILL_SCALE));
     }
 }

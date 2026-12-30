@@ -6,6 +6,7 @@
 
 mod apps;
 mod art;
+mod caption;
 mod capture;
 mod clicks;
 pub mod config;
@@ -175,6 +176,7 @@ fn open(cfg: DockConfig, shared: Arc<Shared>, ready: SyncSender<isize>) -> windo
     if ready.send(input.0 as isize).is_ok() {
         turn(&mut stage);
     }
+    stage.stop_watching();
     drop_in_order(stage, hooks, files.ok());
     for h in [input, display] {
         if let Err(e) = unsafe { DestroyWindow(h) } {

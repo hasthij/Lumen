@@ -18,6 +18,8 @@ mod movebar;
 mod icon;
 mod island;
 mod launcher;
+mod reach;
+mod reach_verb;
 mod macnotif;
 #[macro_use]
 mod log;

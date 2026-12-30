@@ -148,6 +148,8 @@ pub struct Stage {
     pub resizing: Option<(u32, f32)>,
 
     pub overlay: Overlay,
+    /// Every press of the mouse is being sent here, for minimize buttons.
+    pub watching_presses: bool,
     previews: Previews,
     /// The windows of the app under the mouse, while they are on show.
     pub peek: Option<Peek>,
@@ -199,6 +201,7 @@ impl Stage {
             input_rect: RECT::default(),
             resizing: None,
             overlay: Overlay::default(),
+            watching_presses: false,
             previews: Previews::default(),
             peek: None,
             peek_pending: String::new(),
@@ -637,12 +640,15 @@ impl Stage {
             }
             window::TIMER_SPRING_OPEN => self.spring_open(),
             window::TIMER_SECOND => self.second(),
+            window::TIMER_DISARM => self.overlay.disarm(),
             window::TIMER_COVER if !self.fullscreen => self.check_covered(),
             _ => {}
         }
     }
 
     fn second(&mut self) {
+        // Settings and Windows' own animation switch decide this; both may have changed.
+        self.watch_presses();
         if let Some(e) = self.picture.as_ref().and_then(|p| p.removed()) {
             return self.lost(e);
         }
@@ -681,6 +687,8 @@ impl Stage {
         self.fullscreen = full;
         window::show(self.display, !full);
         window::show(self.input, !full);
+        // A game must not be slowed by every move of the mouse arriving here too.
+        self.watch_presses();
         self.previews.show(!full);
         if full {
             self.peek_close();
@@ -1103,8 +1111,14 @@ impl Stage {
             Event::Timer(id) => self.timer(id),
             Event::Windows => self.ask_windows(),
             Event::Flash(h) => self.flash(h),
-            // Windows plays its own animation for this; a picture flown in afterwards would twitch.
-            Event::Minimized => self.ask_windows(),
+            // Only a window whose button was seen pressed flies: any other has Windows' own
+            // animation running, and a picture flown in on top of it would twitch.
+            Event::Minimized(h) => {
+                self.minimized_elsewhere(h);
+                self.ask_windows();
+            }
+            Event::PressedAnywhere => self.pressed_anywhere(),
+            Event::ReleasedAnywhere => self.released_anywhere(),
             Event::Restored(h) => {
                 self.overlay.opened_elsewhere(h);
                 self.ask_windows();

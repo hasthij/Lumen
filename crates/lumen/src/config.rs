@@ -208,6 +208,8 @@ pub struct IslandConfig {
     pub copy_nudge: bool,
     /// How long the copy nudge stays out, 300-3000 ms.
     pub nudge_ms: u32,
+    /// Closed island look: "clock" (time and date pill) or "orb" (logo).
+    pub peek: String,
     /// Clipboard pin, delete and search controls.
     pub clip_tools: bool,
     /// Keep copied images in the clipboard history.
@@ -271,6 +273,7 @@ impl Default for IslandConfig {
             paste_on_click: true,
             copy_nudge: true,
             nudge_ms: 700,
+            peek: "clock".into(),
             clip_tools: true,
             clip_images: false,
             media_controls: true,
@@ -363,6 +366,9 @@ impl IslandConfig {
         self.history_days = self.history_days.clamp(1, 30);
         self.clip_cards = self.clip_cards.clamp(2, 8);
         self.nudge_ms = self.nudge_ms.clamp(300, 3000);
+        if self.peek != "orb" {
+            self.peek = "clock".into();
+        }
         if self.bg.len() != 7 || !self.bg.starts_with('#') || u32::from_str_radix(&self.bg[1..], 16).is_err() {
             self.bg = "#000000".into();
         }

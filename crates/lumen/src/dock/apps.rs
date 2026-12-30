@@ -1,15 +1,16 @@
 //! Starting, showing and closing other programs.
 
+use crate::reach_verb::Verb;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, BOOL, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_DELETE, VK_HOME, VK_LEFT, VK_LWIN, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW,
-    GetForegroundWindow, GetWindowLongW, GWL_EXSTYLE, SW_SHOWNOACTIVATE, WS_EX_TOPMOST, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindowAsync, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_MINIMIZE, SW_RESTORE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
+    GetForegroundWindow, GetWindowLongW, GWL_EXSTYLE, WS_EX_TOPMOST, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use super::config::DockPin;
@@ -98,7 +99,7 @@ pub fn launch(app: &DockPin) {
 pub fn activate(id: isize) {
     unsafe {
         if is_minimized(id) {
-            let _ = ShowWindowAsync(hwnd(id), SW_RESTORE);
+            crate::reach::show(hwnd(id), Verb::Restore);
         }
         if !SetForegroundWindow(hwnd(id)).as_bool() {
             shell::switch_to(hwnd(id));
@@ -121,23 +122,15 @@ pub fn is_topmost(id: isize) -> bool {
 
 /// Brings a minimized window back without giving it the focus.
 pub fn restore_quietly(id: isize) {
-    unsafe {
-        let _ = ShowWindowAsync(hwnd(id), SW_SHOWNOACTIVATE);
-    }
+    crate::reach::show(hwnd(id), Verb::Show);
 }
 
 pub fn minimize(id: isize) {
-    unsafe {
-        let _ = ShowWindowAsync(hwnd(id), SW_MINIMIZE);
-    }
+    crate::reach::show(hwnd(id), Verb::Minimize);
 }
 
 pub fn close(id: isize) {
-    unsafe {
-        if let Err(e) = PostMessageW(hwnd(id), WM_CLOSE, WPARAM(0), LPARAM(0)) {
-            crate::warn!("window could not be asked to close: {e}");
-        }
-    }
+    crate::reach::close(hwnd(id));
 }
 
 pub fn force_quit(id: isize) {
@@ -153,6 +146,7 @@ pub fn force_quit(id: isize) {
                 }
                 let _ = CloseHandle(p);
             }
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => crate::reach::end_as_admin(pid, true),
             Err(e) => crate::warn!("program could not be ended: {e}"),
         }
     }

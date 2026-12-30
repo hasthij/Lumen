@@ -16,7 +16,13 @@ fn main() {
     println!("cargo:rerun-if-changed={}", dir.join("lumen.rc").display());
     println!("cargo:rerun-if-changed={}", dir.join("lumen.ico").display());
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
+    println!("cargo:rustc-link-arg-bin=lumen=/MANIFESTINPUT:{}", manifest.display());
+
+    // The helper asks for UI access; the linker must not add its own execution level.
+    let reach = dir.join("lumen-reach.manifest");
+    println!("cargo:rerun-if-changed={}", reach.display());
+    println!("cargo:rustc-link-arg-bin=lumen-reach=/MANIFESTUAC:NO");
+    println!("cargo:rustc-link-arg-bin=lumen-reach=/MANIFESTINPUT:{}", reach.display());
 
     // Embed the application icon (shown on the taskbar, in Explorer and in the Start menu).
     match find_rc() {
@@ -24,7 +30,7 @@ fn main() {
             let out = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default()).join("lumen.res");
             let ok = Command::new(rc).current_dir(&dir).arg("/nologo").arg("/fo").arg(&out).arg("lumen.rc").status().map(|s| s.success()).unwrap_or(false);
             if ok {
-                println!("cargo:rustc-link-arg-bins={}", out.display());
+                println!("cargo:rustc-link-arg-bin=lumen={}", out.display());
             } else {
                 println!("cargo:warning=could not compile the icon resource");
             }

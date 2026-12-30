@@ -12,7 +12,7 @@ use super::overlay::{self, Scene};
 use super::stage::Stage;
 use super::window::{self, Button};
 use super::work::Job;
-use super::{apps, drop, tray, Out};
+use super::{apps, caption, drop, tray, Out};
 use crate::launcher::item::Action;
 use crate::launcher::shell;
 
@@ -22,6 +22,8 @@ const DRAG_FROM: i32 = 6;
 const OUT_AT: f32 = 1.9;
 /// Holding files over an app this long brings it to the front.
 const SPRING_OPEN_MS: u32 = 600;
+/// A window that has not gone this long after its button was let go of is not going.
+const DISARM_MS: u32 = 500;
 /// The middle of an icon takes files; near its ends they go between the icons.
 const EDGE_PART: f32 = 0.2;
 const SIZES: std::ops::RangeInclusive<f32> = 32.0..=96.0;
@@ -303,7 +305,7 @@ impl Stage {
     fn effect_on(&self, hwnd: isize) -> bool {
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let known = unsafe { GetMonitorInfoW(MonitorFromWindow(apps::hwnd(hwnd), MONITOR_DEFAULTTONEAREST), &mut info).as_bool() };
-        self.effects() && !self.fullscreen && known && info.rcMonitor == self.geo.mon
+        self.effects() && !self.fullscreen && known && info.rcMonitor == self.geo.mon && !crate::reach::out_of_reach(apps::hwnd(hwnd))
     }
 
     fn scene(&self, hwnd: isize) -> Option<Scene> {
@@ -334,13 +336,73 @@ impl Stage {
     }
 
     fn minimize_window(&mut self, hwnd: isize) {
-        if self.overlay.turn(hwnd, false) || self.fly_in(hwnd) {
+        if self.overlay.turn(hwnd, false) || self.fly_in(hwnd, false) {
             return;
         }
         apps::minimize(hwnd);
     }
 
-    fn fly_in(&mut self, hwnd: isize) -> bool {
+    /// Listens for minimize buttons only while their windows can fly.
+    pub fn watch_presses(&mut self) {
+        let on = self.effects() && !self.fullscreen;
+        if on == self.watching_presses || self.shared.offscreen {
+            return;
+        }
+        match caption::watch(self.input, on) {
+            Ok(()) => self.watching_presses = on,
+            Err(e) => crate::warn!("dock cannot follow minimize buttons: {e}"),
+        }
+        if !on {
+            self.overlay.disarm();
+        }
+    }
+
+    /// The registration must not outlive the window it is aimed at.
+    pub fn stop_watching(&mut self) {
+        if !self.watching_presses {
+            return;
+        }
+        if let Err(e) = caption::watch(self.input, false) {
+            crate::warn!("dock still follows minimize buttons: {e}");
+        }
+        self.watching_presses = false;
+        self.overlay.disarm();
+    }
+
+    pub fn pressed_anywhere(&mut self) {
+        if !self.watching_presses {
+            return;
+        }
+        let Some(hwnd) = caption::minimize_button_under_cursor() else { return };
+        if self.wins.iter().any(|w| w.hwnd == hwnd) && self.effect_on(hwnd) {
+            unsafe {
+                let _ = KillTimer(self.input, window::TIMER_DISARM);
+            }
+            self.overlay.arm(hwnd);
+        }
+    }
+
+    pub fn released_anywhere(&mut self) {
+        if self.overlay.armed().is_some() && unsafe { SetTimer(self.input, window::TIMER_DISARM, DISARM_MS, None) } == 0 {
+            self.overlay.disarm();
+        }
+    }
+
+    /// A window was minimized by something other than the Dock.
+    pub fn minimized_elsewhere(&mut self, hwnd: isize) {
+        if self.overlay.armed() != Some(hwnd) {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.input, window::TIMER_DISARM);
+        }
+        self.fly_in(hwnd, true);
+        // Nothing left to do when the effect took over.
+        self.overlay.disarm();
+    }
+
+    /// `gone`: the window has minimized already and only its picture is left to fly.
+    fn fly_in(&mut self, hwnd: isize, gone: bool) -> bool {
         if !self.effect_on(hwnd) {
             return false;
         }
@@ -353,7 +415,8 @@ impl Stage {
         }
         let Some(scene) = self.scene(hwnd) else { return false };
         let asked = std::time::Instant::now();
-        match self.overlay.minimize(hwnd, scene) {
+        let flown = if gone { self.overlay.follow(hwnd, scene) } else { self.overlay.minimize(hwnd, scene) };
+        match flown {
             Ok(()) => {
                 // Seen as a gap between the window going and its picture moving.
                 if asked.elapsed() > SLOW_START {
@@ -486,9 +549,8 @@ impl Stage {
         if self.files_target.as_ref() == Some(&target) {
             return;
         }
-        let running = matches!(&target, FilesTarget::Open(k) if self.entry_of(k).is_some_and(|e| !e.windows.is_empty()));
         unsafe {
-            if running {
+            if matches!(target, FilesTarget::Open(_)) {
                 SetTimer(self.input, window::TIMER_SPRING_OPEN, SPRING_OPEN_MS, None);
             } else {
                 // There may be none.
@@ -526,11 +588,18 @@ impl Stage {
     }
 
     pub fn spring_open(&mut self) {
+        // Once per hover: the timer would otherwise keep firing, and launch the app again.
+        unsafe {
+            let _ = KillTimer(self.input, window::TIMER_SPRING_OPEN);
+        }
         // The files may have been let go of somewhere else in the meantime.
         let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
         if let (true, Some(FilesTarget::Open(k))) = (held, &self.files_target) {
-            if let Some(w) = self.entry_of(k).and_then(|e| e.windows.first().map(|w| w.hwnd)) {
-                self.open_window(w);
+            let Some(entry) = self.entry_of(k) else { return };
+            // As a click: a window that is already up first, else one comes back.
+            match entry.windows.iter().find(|w| !apps::is_minimized(w.hwnd)).or(entry.windows.first()) {
+                Some(w) => self.open_window(w.hwnd),
+                None => self.launch(&entry),
             }
         }
     }

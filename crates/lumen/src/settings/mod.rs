@@ -223,6 +223,7 @@ enum Hit {
     IslandAnim(&'static str),
     IslandBg(u32),
     IslandNudge,
+    IslandPeek(&'static str),
     IslandPaste,
     IslandFeat(&'static str),
     IslandPreset(&'static str),
@@ -839,6 +840,10 @@ impl Settings {
             }
             Hit::IslandNudge => {
                 self.cfg.island.copy_nudge = !self.cfg.island.copy_nudge;
+                self.commit_config();
+            }
+            Hit::IslandPeek(v) => {
+                self.cfg.island.peek = v.into();
                 self.commit_config();
             }
             Hit::IslandFeat(f) => {
@@ -1931,6 +1936,8 @@ impl Settings {
     }
 
     fn island_look(&mut self, mut y: f32) -> f32 {
+        let peek = self.cfg.island.peek.clone();
+        y = self.choice_card(y, "Closed look", "What shows at the screen edge before it opens", &[("clock", "Clock"), ("orb", "Logo orb")], &peek, Hit::IslandPeek);
         let isl = self.cfg.island.clone();
         let themes = [("smoke", "Smoke"), ("ink", "Ink"), ("frost", "Frost"), ("liquid", "Liquid"), ("aura", "Aura"), ("custom", "Custom")];
         y = self.choice_card(y, "Theme", "Sets Look and Glass in one go", &themes, &isl.theme, Hit::IslandPreset);
