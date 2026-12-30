@@ -8,6 +8,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ};
 use windows::Win32::System::Shutdown::{ExitWindowsEx, LockWorkStation, EWX_LOGOFF, SHUTDOWN_REASON};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -117,6 +118,20 @@ pub fn copy(owner: HWND, text: &str) -> bool {
 /// Windows Terminal if installed, otherwise Command Prompt, started in `dir`.
 pub fn terminal(dir: &str) -> bool {
     execute("open", "wt.exe", &format!("-d \"{dir}\""), None) || execute("open", "cmd.exe", "", Some(dir))
+}
+
+/// Makes `hwnd` the window that typing goes to; false if Windows refused. It refuses a
+/// process that did not get the last input, which is so when a hot corner asks; an input
+/// that does nothing makes Lumen that process. Without it the typing goes to the window behind.
+pub fn take_keyboard(hwnd: HWND) -> bool {
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+        SendInput(&[nothing], std::mem::size_of::<INPUT>() as i32);
+        SetForegroundWindow(hwnd).as_bool()
+    }
 }
 
 pub fn switch_to(hwnd: HWND) -> bool {

@@ -115,7 +115,10 @@ impl<A: Copy + PartialEq> Loop<'_, A> {
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP => self.released(in_root, y),
                 WM_HOTKEY => dropdown::key_of(msg.wParam.0).map_or(Step::Stay, |k| self.key(k)),
-                dropdown::WM_DISMISS => Step::Done(None),
+                dropdown::WM_DISMISS => {
+                    crate::info!("dock menu dismissed by a click outside it");
+                    Step::Done(None)
+                }
                 _ => {
                     unsafe {
                         DispatchMessageW(&msg);

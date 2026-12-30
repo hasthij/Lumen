@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::dock::config::DockConfig;
+use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
 use crate::look;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -18,6 +20,11 @@ pub(super) enum DockSlider {
     StackFiles,
     Hue,
     Light,
+    PadColumns,
+    PadRows,
+    PadIcon,
+    PadBlur,
+    PadDim,
 }
 
 impl DockSlider {
@@ -35,6 +42,11 @@ impl DockSlider {
             Self::EdgeGap => (0, 48, 1),
             Self::StackFiles => (1, crate::dock::config::MOST_STACK_FILES, 1),
             Self::Hue => (0, 360, 1),
+            Self::PadColumns => (4, 10, 1),
+            Self::PadRows => (3, 6, 1),
+            Self::PadIcon => (60, 130, 5),
+            Self::PadBlur => (0, 100, 1),
+            Self::PadDim => (0, 70, 1),
         }
     }
 
@@ -51,6 +63,11 @@ impl DockSlider {
             Self::Radius => &mut c.radius,
             Self::EdgeGap => &mut c.edge_gap,
             Self::StackFiles => &mut c.stack_files,
+            Self::PadColumns => &mut c.launchpad_columns,
+            Self::PadRows => &mut c.launchpad_rows,
+            Self::PadIcon => &mut c.launchpad_icon_size,
+            Self::PadBlur => &mut c.launchpad_blur,
+            Self::PadDim => &mut c.launchpad_dim,
             Self::Hue | Self::Light => return None,
         })
     }
@@ -80,13 +97,19 @@ impl DockSlider {
     pub(super) fn label(self, c: &DockConfig) -> String {
         let v = self.get(c);
         match self {
-            Self::Magnification | Self::Spread | Self::Speed | Self::Opacity | Self::Light => format!("{v}%"),
+            Self::Magnification | Self::Spread | Self::Speed | Self::Opacity | Self::Light | Self::PadIcon | Self::PadBlur | Self::PadDim => format!("{v}%"),
             Self::HideDelay | Self::EffectMs => format!("{v} ms"),
             Self::Size | Self::Radius | Self::EdgeGap => format!("{v} px"),
-            Self::StackFiles => v.to_string(),
+            Self::StackFiles | Self::PadColumns | Self::PadRows => v.to_string(),
             Self::Hue => format!("{v}°"),
         }
     }
+}
+
+/// Asks before the user's pages and folders are thrown out.
+unsafe fn confirm_reset(owner: HWND) -> bool {
+    let text = w!("Reset Launchpad's layout?\n\nYour pages and folders are replaced by the starting order.");
+    MessageBoxW(owner, text, w!("Lumen"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
 }
 
 /// The switch called `id`.
@@ -102,6 +125,9 @@ fn switch<'a>(c: &'a mut DockConfig, id: &str) -> Option<&'a mut bool> {
         "recents" => &mut c.recents,
         "bounce" => &mut c.bounce,
         "labels" => &mut c.labels,
+        "launchpad" => &mut c.launchpad,
+        "lp_labels" => &mut c.launchpad_labels,
+        "lp_animate" => &mut c.launchpad_animate,
         "start" => &mut c.start,
         "search" => &mut c.search,
         "tray" => &mut c.tray,
@@ -175,6 +201,20 @@ impl Settings {
 
     fn dock_icons(&mut self, mut y: f32) -> f32 {
         y = self.section("Built-in icons", y);
+        y = self.dock_switch(y, "Launchpad", "All your apps on one screen, from the tile at the left end", "launchpad");
+        if self.cfg.dock.launchpad {
+            let (status, ok) = if !self.cfg.modules.dock {
+                ("Dock is off", true)
+            } else if self.cfg.dock.launchpad_hotkey.is_empty() {
+                ("Click the field to set one", true)
+            } else if self.status.launchpad_hotkey_ok {
+                ("Works in every app", true)
+            } else {
+                ("In use by another app or shortcut", false)
+            };
+            y = self.shortcut_card(y, "Launchpad shortcut", status, ok, "launchpad");
+            y = self.launchpad_cards(y);
+        }
         y = self.dock_switch(y, "Start", "Opens the Start menu", "start");
         y = self.dock_switch(y, "Search", "Opens Lumen's launcher, or Windows Search when that is off", "search");
         y = self.dock_switch(y, "Downloads", "Click it for your newest downloads", "downloads");
@@ -187,6 +227,31 @@ impl Settings {
         y = self.dock_switch(y, "Recent apps", "Keep the last three closed apps", "recents");
         y = self.dock_switch(y, "Running dots", "A dot under every open app", "dots");
         self.dock_switch(y, "Names", "Show the name above the icon under the mouse", "labels")
+    }
+
+    fn launchpad_cards(&mut self, mut y: f32) -> f32 {
+        y = self.dock_slider(y, "Launchpad columns", "Apps across one page", DockSlider::PadColumns);
+        y = self.dock_slider(y, "Launchpad rows", "Apps down one page; short screens show fewer", DockSlider::PadRows);
+        y = self.dock_slider(y, "Launchpad icon size", "Compared with the size that fits the screen", DockSlider::PadIcon);
+        y = self.dock_switch(y, "Launchpad names", "Show each app's name under its icon", "lp_labels");
+        y = self.dock_slider(y, "Background blur", "How soft the wallpaper behind the apps is", DockSlider::PadBlur);
+        y = self.dock_slider(y, "Background darkening", "Makes the names easier to read", DockSlider::PadDim);
+        y = self.dock_switch(y, "Launchpad animations", "Zooming, sliding and folders opening", "lp_animate");
+        self.card(y, CARD_H, "Arrangement", "Start over: apps and folders as on the first opening");
+        self.button(RIGHT, y + CARD_H / 2.0, "Reset layout", Hit::LaunchpadReset);
+        y + CARD_STEP
+    }
+
+    pub(super) fn reset_launchpad(&mut self) {
+        if !unsafe { confirm_reset(self.hwnd) } {
+            return;
+        }
+        if let Err(e) = crate::dock::launchpad::reset_arrangement() {
+            crate::warn!("Launchpad's arrangement could not be reset: {e}");
+            return;
+        }
+        self.cfg.dock.launchpad_resets = self.cfg.dock.launchpad_resets.wrapping_add(1);
+        self.commit_config();
     }
 
     fn dock_windows(&mut self, mut y: f32) -> f32 {
@@ -223,7 +288,7 @@ impl Settings {
 mod tests {
     use super::*;
 
-    const ALL: [DockSlider; 12] = [
+    const ALL: [DockSlider; 17] = [
         DockSlider::Size,
         DockSlider::Magnification,
         DockSlider::Spread,
@@ -236,6 +301,11 @@ mod tests {
         DockSlider::StackFiles,
         DockSlider::Hue,
         DockSlider::Light,
+        DockSlider::PadColumns,
+        DockSlider::PadRows,
+        DockSlider::PadIcon,
+        DockSlider::PadBlur,
+        DockSlider::PadDim,
     ];
 
     #[test]

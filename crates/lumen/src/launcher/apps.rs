@@ -48,7 +48,8 @@ impl Index {
     /// Starts the index thread. `notify` gets `msg` posted after every rescan.
     pub fn start(notify: HWND, msg: u32) -> Arc<Self> {
         let index = Arc::new(Self {
-            apps: Mutex::new(Arc::new(Vec::new())),
+            // The last run's list, so there is something to show before the first scan.
+            apps: Mutex::new(Arc::new(kept_apps(&apps_file()))),
             scanned: Mutex::new(None),
             wake: unsafe { CreateEventW(None, false, true, None).unwrap_or_default() },
             stop: unsafe { CreateEventW(None, true, false, None).unwrap_or_default() },
@@ -136,6 +137,9 @@ impl Index {
             }
             if changed {
                 crate::info!("app index: {} apps ({} ms)", apps.len(), started.elapsed().as_millis());
+                if let Err(e) = crate::cache::write(&apps_file(), encode(&apps).as_bytes()) {
+                    crate::warn!("the app list could not be kept: {e}");
+                }
                 if let Ok(mut a) = self.apps.lock() {
                     *a = Arc::new(apps);
                 }
@@ -154,6 +158,15 @@ impl Index {
             let _ = CloseHandle(self.stop);
         }
     }
+}
+
+fn apps_file() -> std::path::PathBuf {
+    crate::cache::dir().join("apps.tsv")
+}
+
+/// Nothing when no list has been kept, as on a first start.
+fn kept_apps(file: &std::path::Path) -> Vec<App> {
+    std::fs::read_to_string(file).map(|text| decode(&text)).unwrap_or_default()
 }
 
 fn same(a: &[App], b: &[App]) -> bool {
@@ -273,7 +286,7 @@ fn scan_apps_folder() -> Vec<App> {
 }
 
 unsafe fn app_from_item(item: &IShellItem) -> Option<App> {
-    let name = display_name(item, SIGDN_NORMALDISPLAY)?;
+    let name = readable(display_name(item, SIGDN_NORMALDISPLAY)?);
     let id = display_name(item, SIGDN_PARENTRELATIVEPARSING)?;
     if name.is_empty() || id.is_empty() {
         return None;
@@ -292,6 +305,15 @@ unsafe fn app_from_item(item: &IShellItem) -> Option<App> {
     let path = link_target.or_else(|| known_folder_path(&id)).filter(|p| std::path::Path::new(p).exists());
     let packaged = path.is_none() && id.contains('!');
     Some(App { name, launch: format!("{APPS_FOLDER}{id}"), path, packaged })
+}
+
+/// Some Store apps hand out the key of their name (`ms-resource:PhotosDisplayName`) instead
+/// of the name; the word in the key is the best there is.
+fn readable(name: String) -> String {
+    let Some(key) = name.strip_prefix("ms-resource:") else { return name };
+    let word = key.rsplit('/').next().unwrap_or(key);
+    let word = ["DisplayName", "AppName"].iter().find_map(|tail| word.strip_suffix(tail)).unwrap_or(word);
+    if word.is_empty() { name } else { word.into() }
 }
 
 unsafe fn display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
@@ -315,7 +337,7 @@ fn known_folder_path(id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod helper_tests {
-    use super::{decode, encode, App};
+    use super::{decode, encode, kept_apps, readable, App};
 
     #[test]
     fn the_helpers_app_list_arrives_as_it_was_sent() {
@@ -325,6 +347,18 @@ mod helper_tests {
         ];
         let got = decode(&encode(&sent));
         assert_eq!(format!("{got:?}"), format!("{sent:?}"));
+    }
+
+    #[test]
+    fn there_is_no_kept_list_before_the_first_one() {
+        assert!(kept_apps(std::path::Path::new("no such folder/apps.tsv")).is_empty());
+    }
+
+    #[test]
+    fn a_name_left_as_a_resource_key_is_made_readable() {
+        assert_eq!(readable("ms-resource:PhotosDisplayName".into()), "Photos");
+        assert_eq!(readable("ms-resource://pkg/Resources/AppName".into()), "ms-resource://pkg/Resources/AppName");
+        assert_eq!(readable("Paint".into()), "Paint");
     }
 
     #[test]

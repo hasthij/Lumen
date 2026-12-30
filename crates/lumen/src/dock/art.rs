@@ -49,6 +49,11 @@ impl Art {
 const LABEL_TEXT: f32 = 13.0;
 const LABEL_PAD_X: f32 = 11.0;
 const LABEL_PAD_Y: f32 = 5.0;
+const CAPTION_TEXT: f32 = 13.0;
+/// The blue dot before the name of a new app, in logical pixels.
+const NEW_DOT_STEP: f32 = 12.0;
+const NEW_DOT_RADIUS: f32 = 3.5;
+const NEW_BLUE: [f32; 3] = [0.20, 0.62, 1.0];
 
 unsafe fn round_stroke(factory: &ID2D1Factory) -> Result<ID2D1StrokeStyle> {
     let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 1.0, ..Default::default() };
@@ -221,16 +226,131 @@ impl<'a> Pen<'a> {
 
     /// The dark tile behind the built-in icons. Returns its box: (offset, size).
     fn tile(&self, side: f32) -> Result<(f32, f32)> {
+        self.tile_of(side, TILE_TOP, TILE_BOTTOM, 0.12)
+    }
+
+    /// A rounded tile shaded from `top` to `bottom`, with a light rim `rim` opaque.
+    fn tile_of(&self, side: f32, top: [f32; 3], bottom: [f32; 3], rim: f32) -> Result<(f32, f32)> {
         let inset = side * 0.05;
         let size = side - 2.0 * inset;
         let r = size * 0.23;
-        let fill = self.gradient((0.0, inset), (0.0, inset + size), &[(0.0, TILE_TOP, 1.0), (1.0, TILE_BOTTOM, 1.0)])?;
+        let fill = self.gradient((0.0, inset), (0.0, inset + size), &[(0.0, top, 1.0), (1.0, bottom, 1.0)])?;
         let edge = side * 0.02;
         unsafe {
             self.dc.FillRoundedRectangle(&rounded(inset, inset, size, size, r), &fill);
-            self.dc.DrawRoundedRectangle(&rounded(inset + edge / 2.0, inset + edge / 2.0, size - edge, size - edge, r), &self.solid(WHITE, 0.12)?, edge, None);
+            self.dc.DrawRoundedRectangle(&rounded(inset + edge / 2.0, inset + edge / 2.0, size - edge, size - edge, r), &self.solid(WHITE, rim)?, edge, None);
         }
         Ok((inset, size))
+    }
+
+    /// Nine bright apps, as macOS draws Launchpad: on the dark tile of the other built-in icons
+    /// when the Dock is dark, on a silver one when it is light.
+    pub fn launchpad(&self, side: f32, dark: bool) -> Result<()> {
+        // Each app: the colour at its top, then at its bottom.
+        const APPS: [([f32; 3], [f32; 3]); 9] = [
+            ([1.0, 0.46, 0.42], [0.91, 0.19, 0.24]),
+            ([1.0, 0.71, 0.29], [0.97, 0.49, 0.09]),
+            ([1.0, 0.87, 0.33], [0.98, 0.70, 0.05]),
+            ([0.55, 0.90, 0.40], [0.16, 0.71, 0.29]),
+            ([0.35, 0.85, 0.89], [0.04, 0.62, 0.74]),
+            ([0.37, 0.71, 1.0], [0.04, 0.43, 0.93]),
+            ([0.55, 0.53, 0.98], [0.33, 0.28, 0.82]),
+            ([0.85, 0.50, 0.94], [0.62, 0.23, 0.79]),
+            ([0.72, 0.75, 0.80], [0.45, 0.49, 0.56]),
+        ];
+        const SILVER_TOP: [f32; 3] = [0.93, 0.94, 0.96];
+        const SILVER_BOTTOM: [f32; 3] = [0.70, 0.72, 0.77];
+        const CELL: f32 = 0.22;
+        const GAP: f32 = 0.055;
+        const CORNER: f32 = 0.28;
+        let (inset, size) = if dark { self.tile(side)? } else { self.tile_of(side, SILVER_TOP, SILVER_BOTTOM, 0.55)? };
+        let (cell, gap) = (size * CELL, size * GAP);
+        let from = inset + (size - 3.0 * cell - 2.0 * gap) / 2.0;
+        for (i, (top, bottom)) in APPS.into_iter().enumerate() {
+            let (x, y) = (from + (i % 3) as f32 * (cell + gap), from + (i / 3) as f32 * (cell + gap));
+            let fill = self.gradient((x, y), (x, y + cell), &[(0.0, top, 1.0), (1.0, bottom, 1.0)])?;
+            let shade = self.solid([0.0, 0.0, 0.0], 0.18)?;
+            unsafe {
+                self.dc.FillRoundedRectangle(&rounded(x, y + size * 0.012, cell, cell, cell * CORNER), &shade);
+                self.dc.FillRoundedRectangle(&rounded(x, y, cell, cell, cell * CORNER), &fill);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Launchpad -----------------------------------------------------------------------
+
+    /// A plain white rounded box, `alpha` opaque.
+    pub fn fill(&self, w: f32, h: f32, radius: f32, alpha: f32) -> Result<()> {
+        unsafe { self.dc.FillRoundedRectangle(&rounded(0.0, 0.0, w, h, radius), &self.solid(WHITE, alpha)?) };
+        Ok(())
+    }
+
+    /// An app's name under its icon, cut short when it is wider than its place.
+    pub fn caption(&self, text: &str, w: f32, h: f32, scale: f32) -> Result<()> {
+        self.shadowed(text, CAPTION_TEXT * scale, DWRITE_FONT_WEIGHT_NORMAL, w, h, scale, 0.0).map(drop)
+    }
+
+    /// A caption with the blue dot that marks an app as new.
+    pub fn new_caption(&self, text: &str, w: f32, h: f32, scale: f32) -> Result<()> {
+        let lead = (NEW_DOT_STEP * scale).round();
+        let x = self.shadowed(text, CAPTION_TEXT * scale, DWRITE_FONT_WEIGHT_NORMAL, w, h, scale, lead)?;
+        self.circle(x - lead / 2.0, h / 2.0, NEW_DOT_RADIUS * scale, NEW_BLUE, 1.0)
+    }
+
+    pub fn heading(&self, text: &str, w: f32, h: f32, size: f32) -> Result<()> {
+        self.shadowed(text, size, DWRITE_FONT_WEIGHT_SEMI_BOLD, w, h, size / CAPTION_TEXT, 0.0).map(drop)
+    }
+
+    /// Centres the text and `lead` pixels before it; returns where the text starts.
+    #[allow(clippy::too_many_arguments)]
+    fn shadowed(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, w: f32, h: f32, scale: f32, lead: f32) -> Result<f32> {
+        let text = self.cut(text, size, weight, w - lead)?;
+        let (layout, tw, th) = self.art.text(&text, size, weight)?;
+        let (x, y) = (((w - tw + lead) / 2.0).round(), ((h - th) / 2.0).round());
+        unsafe {
+            self.dc.DrawTextLayout(at(x, y + scale.round().max(1.0)), &layout, &self.solid([0.0, 0.0, 0.0], 0.55)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.dc.DrawTextLayout(at(x, y), &layout, &self.solid(WHITE, 1.0)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        Ok(x)
+    }
+
+    /// `text`, or as much of it as fits in `width` with an ellipsis.
+    fn cut(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, width: f32) -> Result<String> {
+        let mut out = text.to_string();
+        let mut kept = text.chars().count();
+        while kept > 1 && self.art.text(&out, size, weight)?.1 > width {
+            kept -= 1;
+            out = text.chars().take(kept).collect::<String>().trim_end().to_string() + "…";
+        }
+        Ok(out)
+    }
+
+    /// The round button that takes a wiggling app out.
+    pub fn cross_badge(&self, side: f32) -> Result<()> {
+        let c = side / 2.0;
+        self.circle(c, c, c, [0.86, 0.87, 0.89], 0.96)?;
+        let (a, b, width) = (side * 0.33, side * 0.67, side * 0.1);
+        self.line(&[(a, a), (b, b)], [0.1, 0.1, 0.12], 1.0, width)?;
+        self.line(&[(b, a), (a, b)], [0.1, 0.1, 0.12], 1.0, width)
+    }
+
+    /// The search box, with what has been typed or a hint.
+    pub fn search_field(&self, query: &str, w: f32, h: f32, scale: f32) -> Result<()> {
+        let r = 8.0 * scale;
+        unsafe {
+            self.dc.FillRoundedRectangle(&rounded(0.0, 0.0, w, h, r), &self.solid(WHITE, 0.14)?);
+            self.dc.DrawRoundedRectangle(&rounded(0.5, 0.5, w - 1.0, h - 1.0, r), &self.solid(WHITE, 0.28)?, 1.0, None);
+        }
+        let (c, lens, width) = (h / 2.0, h * 0.18, 1.6 * scale);
+        unsafe { self.dc.DrawEllipse(&D2D1_ELLIPSE { point: at(c, c - lens * 0.2), radiusX: lens, radiusY: lens }, &self.solid(WHITE, 0.7)?, width, None) };
+        self.line(&[(c + lens * 0.72, c + lens * 0.52), (c + lens * 1.5, c + lens * 1.3)], WHITE, 0.7, width)?;
+        let (shown, alpha) = if query.is_empty() { ("Search", 0.55) } else { (query, 1.0) };
+        let size = CAPTION_TEXT * scale;
+        let shown = self.cut(shown, size, DWRITE_FONT_WEIGHT_NORMAL, w - h - r)?;
+        let (layout, _, th) = self.art.text(&shown, size, DWRITE_FONT_WEIGHT_NORMAL)?;
+        unsafe { self.dc.DrawTextLayout(at(h, ((h - th) / 2.0).round()), &layout, &self.solid(WHITE, alpha)?, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        Ok(())
     }
 
     /// The Windows logo.

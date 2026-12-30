@@ -54,6 +54,7 @@ fn lines(entry: Option<&Entry>, more: bool) -> Vec<Line<Command>> {
     match entry.map(|e| (e.kind, e)) {
         Some((Kind::App | Kind::Window, e)) => app_lines(e, more),
         Some((Kind::File | Kind::Downloads, _)) => vec![item("Open", Command::Open), item("Show in Folder", Command::ShowInFolder), item("Remove from Dock", Command::Remove)],
+        Some((Kind::Launchpad, _)) => vec![item("Open", Command::Open), item("Remove from Dock", Command::Remove)],
         Some((Kind::Bin, _)) => vec![item("Open", Command::Open), item("Empty Recycle Bin…", Command::EmptyBin)],
         _ => vec![item("Dock Settings…", Command::Settings), Line::Separator, item("Quit Dock", Command::QuitDock), item("Quit Lumen", Command::QuitLumen)],
     }
@@ -128,6 +129,8 @@ impl Stage {
         let entry = self.items.iter().find(|i| i.entry.key == key).map(|i| i.entry.clone());
         let lines = lines(entry.as_ref(), held(VK_SHIFT) || held(VK_MENU));
         let submenu = entry.as_ref().filter(|e| matches!(e.kind, Kind::App | Kind::Window)).map(|e| Submenu { line: Command::Options, lines: option_lines(e, login::enabled(&e.app)) });
+        // Kept in the log: a right click that shows nothing can be told from one that never arrived.
+        crate::info!("dock menu opening for {key:?} with {} lines", lines.len());
         if let Some(c) = self.menu_at(key, lines, submenu) {
             self.run_command(c, entry);
         }
@@ -189,6 +192,7 @@ impl Stage {
         match c {
             Command::Window(h) => self.open_window(h),
             Command::Open if e.kind == Kind::App => self.launch(&e),
+            Command::Open if e.kind == Kind::Launchpad => self.toggle_launchpad(),
             Command::Open if e.kind == Kind::Bin => apps::open("shell:RecycleBinFolder", ""),
             Command::Open => apps::open(&e.app.target, ""),
             Command::Keep => {
@@ -201,6 +205,10 @@ impl Stage {
                 if let Err(err) = login::set(&e.app, on) {
                     crate::warn!("open at login could not be changed for {}: {err}", e.app.name);
                 }
+            }
+            Command::Remove if e.kind == Kind::Launchpad => {
+                self.cfg.launchpad = false;
+                self.config_changed();
             }
             Command::Remove if e.kind == Kind::Downloads => {
                 self.cfg.downloads = false;

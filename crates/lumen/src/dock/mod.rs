@@ -16,6 +16,7 @@ mod genie;
 mod geo;
 mod items;
 mod keys;
+pub mod launchpad;
 mod layout;
 mod login;
 mod menu;
@@ -31,7 +32,7 @@ mod tray;
 mod window;
 mod work;
 
-pub(crate) use apps::{covers, press_keys, press_win, reduced_transparency};
+pub(crate) use apps::{covers, press_keys, press_win, reduced_motion, reduced_transparency, release_keys};
 pub(crate) use tray::open_below as open_tray_below;
 pub(crate) use work::{is_app_window, program_name};
 
@@ -58,6 +59,8 @@ pub enum Out {
     Config(Box<DockConfig>),
     Launcher,
     Settings,
+    /// An app of this name was started from Launchpad.
+    Launched(String),
     /// Turn only the Dock off.
     QuitDock,
     QuitLumen,
@@ -129,6 +132,11 @@ impl Dock {
     pub fn set_config(&self, cfg: DockConfig) {
         *locked(&self.shared.config) = Some(cfg);
         post(self.hwnd, window::WM_CONFIG);
+    }
+
+    /// Opens or closes Launchpad.
+    pub fn launchpad(&self) {
+        post(self.hwnd, window::WM_LAUNCHPAD);
     }
 
     /// What the Dock asked for since the last time.
@@ -363,6 +371,40 @@ pub fn snapshot(mut cfg: DockConfig) -> windows::core::Result<(u32, u32, Vec<u8>
     shot
 }
 
+/// Launchpad as it looks once open, drawn without showing a window or saving its arrangement.
+pub fn launchpad_snapshot(mut cfg: DockConfig) -> windows::core::Result<(u32, u32, Vec<u8>)> {
+    /// Long enough for the list of apps and their icons to arrive.
+    const SETTLE: Duration = Duration::from_secs(8);
+    cfg.hide_taskbar = false;
+    cfg.reserve_space = false;
+    cfg.launchpad = true;
+    cfg.launchpad_animate = false;
+    unsafe { OleInitialize(None)? };
+    let _queue = render::dispatcher_queue()?;
+    let (mut stage, windows) = offscreen(cfg)?;
+    stage.toggle_launchpad();
+    if let Some(pad) = stage.launchpad.as_mut() {
+        pad.forget();
+    }
+    let start = Instant::now();
+    while start.elapsed() < SETTLE {
+        window::pump();
+        while let Some(e) = window::next() {
+            if matches!(e, Event::Worker | Event::Apps) {
+                stage.handle(e);
+            }
+        }
+        stage.frame();
+        std::thread::sleep(FRAME);
+    }
+    let shot = stage.launchpad_shot(&window::pump);
+    std::mem::drop(stage);
+    for h in windows {
+        unsafe { DestroyWindow(h)? };
+    }
+    shot
+}
+
 /// A Dock whose windows are never shown. The windows are the caller's to destroy.
 fn offscreen(cfg: DockConfig) -> windows::core::Result<(Stage, [HWND; 2])> {
     let display = window::create_display()?;
@@ -380,7 +422,7 @@ pub fn stand_alone(cfg: crate::config::Config) {
         for out in dock.take() {
             match out {
                 Out::Launcher => windows_search(),
-                Out::Config(_) | Out::Settings => println!("{out:?}"),
+                Out::Config(_) | Out::Settings | Out::Launched(_) => println!("{out:?}"),
                 Out::QuitDock | Out::QuitLumen => return,
             }
         }

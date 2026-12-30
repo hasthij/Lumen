@@ -56,6 +56,7 @@ pub enum Out {
     Settings,
     QuitBar,
     QuitLumen,
+    Launchpad,
     /// Sleep, shut down and the like; run by [`power`], which may ask first.
     Power(SystemCommand),
 }
@@ -105,6 +106,8 @@ pub struct TopBar {
     /// When that picture has to be taken again.
     watched: backdrop::Watch,
     reveal: Reveal,
+    /// Whether the logo menu offers Launchpad.
+    launchpad: bool,
     /// Whether the bar is meant to be on screen, and how far out of it it is (0 to 1).
     shown: bool,
     out: f32,
@@ -118,7 +121,7 @@ impl TopBar {
         let surface = LayeredSurface::new()?;
         let fonts = Fonts::new()?;
         let hwnd = unsafe { create_window()? };
-        let mut bar = Self { hwnd, surface, fonts, state: State::default(), speaker: status::Speaker::default(), front: HWND::default(), spans: Vec::new(), last_menu: None, hover: None, dropdown: Dropdown::create()?, mon: RECT::default(), scale: 1.0, pos: POINT::default(), registered: false, hidden: true, mode: Mode::parse(autohide), look: Look::default(), material: (0, 100), glazed: false, watched: backdrop::Watch::default(), reveal: Reveal::default(), shown: true, out: 0.0, sliding: None, clock: FrameClock::new() };
+        let mut bar = Self { hwnd, surface, fonts, state: State::default(), speaker: status::Speaker::default(), front: HWND::default(), spans: Vec::new(), last_menu: None, hover: None, dropdown: Dropdown::create()?, mon: RECT::default(), scale: 1.0, pos: POINT::default(), registered: false, hidden: true, mode: Mode::parse(autohide), look: Look::default(), material: (0, 100), glazed: false, watched: backdrop::Watch::default(), reveal: Reveal::default(), launchpad: false, shown: true, out: 0.0, sliding: None, clock: FrameClock::new() };
         bar.foreground_changed();
         bar.place();
         unsafe {
@@ -450,6 +453,10 @@ impl TopBar {
         }
     }
 
+    pub fn set_launchpad(&mut self, available: bool) {
+        self.launchpad = available;
+    }
+
     fn context(&self) -> Context {
         let window = !self.front.is_invalid();
         Context {
@@ -458,6 +465,7 @@ impl TopBar {
             zoomed: window && unsafe { IsZoomed(self.front) }.as_bool(),
             user: std::env::var("USERNAME").unwrap_or_default(),
             windows: open::list(self.front),
+            launchpad: self.launchpad,
         }
     }
 
@@ -740,7 +748,7 @@ pub fn menu_snapshot(cfg: &TopBarConfig, app: &str, name: &str) -> Result<(u32, 
         "help" => Menu::Help,
         _ => Menu::Bar,
     };
-    let context = Context { app: app.into(), window: true, zoomed: false, user: std::env::var("USERNAME").unwrap_or_default(), windows: Vec::new() };
+    let context = Context { app: app.into(), window: true, zoomed: false, user: std::env::var("USERNAME").unwrap_or_default(), windows: Vec::new(), launchpad: true };
     let mut surface = LayeredSurface::new()?;
     let mut fonts = Fonts::new()?;
     let (scene, _) = dropdown::painted(cfg.look(), &menus::lines(menu, &context), Some(0), &mut |t, s| fonts.measure(t, s));

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::SystemTime;
 
 use windows::core::{w, Interface, BSTR, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, WPARAM};
@@ -31,6 +32,8 @@ const EXPLORER_ID: &str = "Microsoft.Windows.Explorer";
 pub enum Job {
     /// The first of `targets` Windows has an icon for, else the window's own icon.
     Icon { key: String, targets: Vec<String>, hwnd: isize, px: i32 },
+    /// An installed app's icon, kept on disk so Windows is asked only once.
+    AppIcon { key: String, target: String, px: i32 },
     /// The Recycle Bin's icon in either state.
     BinIcon { key: String, full: bool, px: i32 },
     BinState,
@@ -130,6 +133,7 @@ impl State {
     fn run(&mut self, job: Job) -> Done {
         match job {
             Job::Icon { key, targets, hwnd, px } => Done::Icon { key, pixels: self.icon(&targets, hwnd, px).map(trim) },
+            Job::AppIcon { key, target, px } => Done::Icon { key, pixels: self.app_icon(target, px) },
             Job::BinIcon { key, full, px } => Done::Icon { key, pixels: self.bin_icon(full, px).map(trim) },
             Job::BinState => Done::BinState { full: bin_full() },
             Job::Windows => Done::Windows(self.windows()),
@@ -143,6 +147,18 @@ impl State {
     fn icon(&self, targets: &[String], hwnd: isize, px: i32) -> Option<Pixels> {
         let wic = self.wic.as_ref()?;
         targets.iter().filter(|t| !t.is_empty()).find_map(|t| unsafe { load(wic, t, px) }).or_else(|| unsafe { window_icon(wic, HWND(hwnd as *mut _)) })
+    }
+
+    fn app_icon(&self, target: String, px: i32) -> Option<Pixels> {
+        let dir = crate::cache::dir();
+        if let Some(kept) = crate::cache::load_icon(&dir, &target, px, SystemTime::now()) {
+            return Some(kept);
+        }
+        let icon = trim(self.icon(std::slice::from_ref(&target), 0, px)?);
+        if let Err(e) = crate::cache::store_icon(&dir, &target, px, &icon) {
+            crate::warn!("an icon could not be kept: {e}");
+        }
+        Some(icon)
     }
 
     fn bin_icon(&self, full: bool, px: i32) -> Option<Pixels> {

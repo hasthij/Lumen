@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::clock::Clock;
 use crate::config::ClockConfig;
 use crate::config::Config;
+use crate::corners::{Corners, Replies};
 use crate::dock::{Dock, Out};
 use crate::topbar::{self, TopBar};
 use crate::island::{Island, MicKey};
@@ -24,6 +25,8 @@ use crate::settings::{Change, Settings, Status};
 use crate::taskbar::{Taskbar, WM_TASKBAR_EVENT};
 
 const WM_TRAY: u32 = WM_APP + 1;
+/// Posted by a second `lumen.exe --launchpad` to open Launchpad.
+pub const WM_OPEN_LAUNCHPAD: u32 = WM_APP + 11;
 /// Posted by a second `lumen.exe --launcher` to open the launcher.
 pub const WM_OPEN_LAUNCHER: u32 = WM_APP + 2;
 /// Posted by a second plain `lumen.exe` to open settings.
@@ -127,6 +130,7 @@ fn watch_delay(tick_ms: u32, desktop_in_front: bool) -> u32 {
 const TIMER_CLOCK: usize = 1;
 const TIMER_TRIM: usize = 2;
 const TIMER_HOTKEY_RETRY: usize = 3;
+const TIMER_LAUNCHPAD_RETRY: usize = 90;
 const TIMER_TASKBAR: usize = 4;
 const TIMER_TASKBAR_ATTACH: usize = 5;
 // 6 is taskbar::TAP_RETRY_TIMER.
@@ -138,6 +142,7 @@ const DESKTOP_WATCH_MS: u32 = 1_000;
 const DESKTOP_SETTLE_MS: u32 = 250;
 const TIMER_MIC_RETRY: usize = 8;
 const HOTKEY_LAUNCHER: i32 = 1;
+const HOTKEY_LAUNCHPAD: i32 = 5;
 /// Mic shortcuts, in the order of `mic_hotkeys()`.
 const MIC_HOTKEYS: [(i32, MicKey); 3] = [(2, MicKey::Mute), (3, MicKey::Up), (4, MicKey::Down)];
 
@@ -154,6 +159,7 @@ const CMD_ISLAND: usize = 109;
 const CMD_MACNOTIF: usize = 110;
 const CMD_DOCK: usize = 111;
 const CMD_TOPBAR: usize = 112;
+const CMD_CORNERS: usize = 113;
 const CMD_QUIT: usize = 199;
 
 thread_local! {
@@ -175,6 +181,7 @@ grid_overlay: Option<crate::gridview::GridOverlay>,
     macnotif: Option<MacNotif>,
     dock: Option<Dock>,
     topbar: Option<TopBar>,
+    corners: Option<Corners>,
     sliver: Option<crate::sliver::Sliver>,
     settings: Option<Settings>,
     taskbar: Option<Taskbar>,
@@ -183,6 +190,7 @@ grid_overlay: Option<crate::gridview::GridOverlay>,
     hotkey_ok: bool,
     /// Per mic shortcut: false when another app holds it.
     mic_hotkey_ok: [bool; 3],
+    launchpad_hotkey_ok: bool,
     taskbar_created: u32,
     icon: HICON,
 }
@@ -201,7 +209,7 @@ pub fn run(open_settings: bool) -> Result<()> {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     };
     let cfg = Config::load();
-    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, dock: None, topbar: None, sliver: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, mic_hotkey_ok: [true; 3], taskbar_created, icon: crate::icon::create() };
+    let app = App { hwnd, cfg, skins: Vec::new(), grid_overlay: None, move_bar: None, desktop_shown: false, launcher: None, island: None, macnotif: None, dock: None, topbar: None, corners: None, sliver: None, settings: None, taskbar: None, taskbar_note: String::new(), hotkey_ok: false, mic_hotkey_ok: [true; 3], launchpad_hotkey_ok: true, taskbar_created, icon: crate::icon::create() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|app| {
         app.add_tray();
@@ -362,6 +370,21 @@ impl App {
             }
             _ => {}
         }
+        match (self.cfg.modules.hotcorners, self.corners.as_mut()) {
+            (true, None) => {
+                let replies = Replies { window: self.hwnd.0 as isize, launchpad: WM_OPEN_LAUNCHPAD, launcher: WM_OPEN_LAUNCHER };
+                self.corners = Corners::start(replies, &self.cfg.hotcorners);
+                if self.corners.is_some() {
+                    crate::info!("hot corners module on");
+                }
+            }
+            (true, Some(c)) => c.set_config(&self.cfg.hotcorners),
+            (false, Some(_)) => {
+                self.corners = None;
+                crate::info!("hot corners module off");
+            }
+            (false, None) => {}
+        }
         if let Some(i) = self.island.as_mut() {
             i.set_bar(self.cfg.modules.topbar.then(|| self.cfg.topbar.look()));
         }
@@ -387,6 +410,7 @@ impl App {
             }
             _ => {}
         }
+        self.sync_launchpad();
         self.schedule_trim();
     }
 
@@ -487,6 +511,7 @@ impl App {
         Status {
             hotkey_ok: self.hotkey_ok,
             mic_hotkey_ok: self.mic_hotkey_ok,
+            launchpad_hotkey_ok: self.launchpad_hotkey_ok,
             skins_running: self.skins.iter().filter(|c| c.has_skin()).count(),
             skin_notes: self
                 .skins
@@ -560,7 +585,56 @@ impl App {
         if let Some(d) = &self.dock {
             d.set_config(self.cfg.dock.clone());
         }
+        self.sync_launchpad();
     }
+
+    /// Launchpad belongs to the Dock: without the Dock, or with it switched off, there is none.
+    fn launchpad_available(&self) -> bool {
+        self.dock.is_some() && self.cfg.dock.launchpad
+    }
+
+    fn open_launchpad(&self) {
+        if let Some(d) = self.dock.as_ref().filter(|_| self.launchpad_available()) {
+            d.launchpad();
+        }
+    }
+
+    /// Shows or takes away the ways into Launchpad that live outside the Dock.
+    fn sync_launchpad(&mut self) {
+        let available = self.launchpad_available();
+        if let Some(bar) = self.topbar.as_mut() {
+            bar.set_launchpad(available);
+        }
+        self.register_launchpad_hotkey();
+    }
+
+    /// Registers the Launchpad shortcut while Launchpad is available. A taken one is retried
+    /// every 15 s, like the launcher's.
+    fn register_launchpad_hotkey(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHPAD); // fails only when it was not registered
+            let _ = KillTimer(self.hwnd, TIMER_LAUNCHPAD_RETRY);
+        }
+        let was = std::mem::replace(&mut self.launchpad_hotkey_ok, true);
+        let combo = self.cfg.dock.launchpad_hotkey.clone();
+        if !self.launchpad_available() || combo.is_empty() {
+            return;
+        }
+        let Some((mods, vk)) = parse_hotkey(&combo) else {
+            crate::error!("invalid Launchpad shortcut '{combo}'");
+            self.launchpad_hotkey_ok = false;
+            return;
+        };
+        if let Err(e) = unsafe { RegisterHotKey(self.hwnd, HOTKEY_LAUNCHPAD, mods | MOD_NOREPEAT, vk) } {
+            if was {
+                crate::warn!("Launchpad shortcut {combo} is taken ({e}); will keep retrying");
+            }
+            self.launchpad_hotkey_ok = false;
+            unsafe { SetTimer(self.hwnd, TIMER_LAUNCHPAD_RETRY, 15_000, None) };
+        }
+    }
+
+
 
     /// Does what the Dock asked for.
     fn dock_requests(&mut self) {
@@ -569,6 +643,7 @@ impl App {
                 Out::Config(dock) => {
                     self.cfg.dock = *dock;
                     self.cfg.save();
+                    self.sync_launchpad();
                     self.sync_settings();
                 }
                 Out::Launcher => match self.launcher.as_mut() {
@@ -581,8 +656,22 @@ impl App {
                         s.show_page(crate::settings::Page::Dock);
                     }
                 }
+                Out::Launched(name) => self.count_launch(&name),
                 Out::QuitDock => self.set_dock(false),
                 Out::QuitLumen => self.command(CMD_QUIT),
+            }
+        }
+    }
+
+    /// An app started from Launchpad ranks higher in the launcher too.
+    fn count_launch(&mut self, name: &str) {
+        let key = format!("{}:{name}", crate::launcher::item::Kind::App.tag());
+        match self.launcher.as_mut() {
+            Some(l) => l.count(&key),
+            None => {
+                let mut history = crate::launcher::history::History::load();
+                history.record(&key);
+                history.save();
             }
         }
     }
@@ -598,6 +687,7 @@ impl App {
             }
             topbar::Out::QuitBar => self.command(CMD_TOPBAR),
             topbar::Out::QuitLumen => self.command(CMD_QUIT),
+            topbar::Out::Launchpad => self.open_launchpad(),
             topbar::Out::Power(cmd) => topbar::power(cmd),
         }
     }
@@ -700,8 +790,11 @@ impl App {
                     let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHER);
                     let _ = KillTimer(self.hwnd, TIMER_HOTKEY_RETRY);
                     self.release_mic_hotkeys();
+                    let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHPAD);
+                    let _ = KillTimer(self.hwnd, TIMER_LAUNCHPAD_RETRY);
                 },
                 Change::RecordingHotkey(false) => {
+                    self.register_launchpad_hotkey();
                     self.register_mic_hotkeys();
                     if self.launcher.is_some() {
                         self.register_hotkey();
@@ -857,6 +950,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.macnotif), CMD_MACNOTIF, w!("Notifications"));
             let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.dock), CMD_DOCK, w!("Dock"));
             let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.topbar), CMD_TOPBAR, w!("Top bar"));
+            let _ = AppendMenuW(menu, MF_STRING | check(self.cfg.modules.hotcorners), CMD_CORNERS, w!("Hot corners"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD, w!("Reload skin"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w!("Open settings file"));
@@ -915,6 +1009,12 @@ impl App {
                 self.apply_modules();
                 self.sync_settings();
             }
+            CMD_CORNERS => {
+                self.cfg.modules.hotcorners = !self.cfg.modules.hotcorners;
+                self.cfg.save();
+                self.apply_modules();
+                self.sync_settings();
+            }
             CMD_OPEN_LAUNCHER => {
                 if let Some(l) = self.launcher.as_mut() {
                     l.show();
@@ -955,6 +1055,9 @@ impl App {
                     return Some(LRESULT(0));
                 }
                 crate::info!("shortcut pressed");
+                if wp.0 as i32 == HOTKEY_LAUNCHPAD {
+                    self.open_launchpad();
+                }
                 if wp.0 as i32 == HOTKEY_LAUNCHER {
                     if let Some(l) = self.launcher.as_mut() {
                         l.toggle(true);
@@ -1054,6 +1157,10 @@ impl App {
                 unsafe { on_update_done(self.hwnd, wp.0 != 0) };
                 Some(LRESULT(0))
             }
+            WM_OPEN_LAUNCHPAD => {
+                self.open_launchpad();
+                Some(LRESULT(0))
+            }
             WM_OPEN_LAUNCHER => {
                 if let Some(l) = self.launcher.as_mut() {
                     l.show();
@@ -1097,6 +1204,7 @@ impl App {
                         }
                     }
                     TIMER_MIC_RETRY => self.register_mic_hotkeys(),
+                    TIMER_LAUNCHPAD_RETRY => self.register_launchpad_hotkey(),
                     TIMER_TRIM => unsafe {
                         trim_working_set();
                         if !release_free_heap() {
@@ -1156,6 +1264,8 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                // Gives up its timers and notifications while the window is still there.
+                self.corners = None;
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))
             }

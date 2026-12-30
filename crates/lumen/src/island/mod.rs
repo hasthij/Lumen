@@ -2,7 +2,7 @@
 //! history and a media player. One layered window, redrawn only while it moves or changes.
 //! The module is created and dropped by the app, so it costs nothing while turned off.
 
-mod clip;
+pub(crate) mod clip;
 pub(crate) use clip::drag_copy;
 pub(crate) mod media;
 pub(crate) mod mixer;

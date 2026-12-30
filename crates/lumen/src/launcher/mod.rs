@@ -147,6 +147,12 @@ impl Launcher {
         self.index.apps().len()
     }
 
+    /// Counts a launch made elsewhere in Lumen.
+    pub fn count(&mut self, key: &str) {
+        self.history.record(key);
+        self.history.save();
+    }
+
     pub fn toggle(&mut self, from_hotkey: bool) {
         crate::info!("launcher toggle: flag visible={}, window visible={}", self.visible, unsafe { IsWindowVisible(self.hwnd).as_bool() });
         // If the flag and the real window disagree (an animation failed, focus was stolen),
@@ -187,7 +193,9 @@ impl Launcher {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE);
             // Windows does the animating (no frames from us), so it costs next to nothing.
             self.animate(false);
-            let _ = SetForegroundWindow(self.hwnd);
+            if !shell::take_keyboard(self.hwnd) {
+                crate::warn!("the launcher did not get the keyboard");
+            }
             let _ = SetFocus(self.hwnd);
             let _ = KillTimer(self.hwnd, TIMER_RELEASE);
             SetTimer(self.hwnd, TIMER_CARET, GetCaretBlinkTime().clamp(300, 1200), None);

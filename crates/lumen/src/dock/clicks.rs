@@ -2,7 +2,7 @@
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_N, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_N, VK_RBUTTON, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, SetTimer, WindowFromPoint, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE};
 
 use super::config::{DockConfig, DockPin};
@@ -90,6 +90,22 @@ fn is_frame_host(exe: &str) -> bool {
     exe.to_lowercase().ends_with("applicationframehost.exe")
 }
 
+/// A second button pressed while the first is still down is ignored. Anything else means the
+/// first press is stale.
+fn keeps_press(old: Button, new: Button, old_held: bool) -> bool {
+    old != new && old_held
+}
+
+/// As the messages have it, so a swapped mouse needs no special care.
+fn button_held(button: Button) -> bool {
+    let key = match button {
+        Button::Left => VK_LBUTTON,
+        Button::Middle => VK_MBUTTON,
+        Button::Right => VK_RBUTTON,
+    };
+    (unsafe { GetKeyState(i32::from(key.0)) }) < 0
+}
+
 pub fn magnify_keys_held() -> bool {
     held(VK_CONTROL) && held(VK_SHIFT)
 }
@@ -134,8 +150,13 @@ impl Stage {
 
     pub fn down(&mut self, button: Button) {
         self.peek_close();
-        if self.press.is_some() {
-            return;
+        if let Some(old) = self.press.as_ref().map(|p| p.button) {
+            if keeps_press(old, button, button_held(old)) {
+                return;
+            }
+            // Its release never arrived; left in place it would swallow every later click.
+            crate::warn!("dock: a {old:?} press was never let go and is dropped");
+            self.capture_lost();
         }
         let (at, u, v) = self.pointer();
         let key = self.key_at(u);
@@ -246,6 +267,7 @@ impl Stage {
         match entry.kind {
             Kind::Start => apps::press_win(None),
             Kind::Search => self.shared.send(Out::Launcher),
+            Kind::Launchpad => self.toggle_launchpad(),
             Kind::App if new_instance => self.launch(&entry),
             Kind::App => self.app_clicked(&entry),
             Kind::File | Kind::Downloads => {
@@ -348,7 +370,7 @@ impl Stage {
         if on == self.watching_presses || self.shared.offscreen {
             return;
         }
-        match caption::watch(self.input, on) {
+        match crate::mouse::watch(self.input, false, on) {
             Ok(()) => self.watching_presses = on,
             Err(e) => crate::warn!("dock cannot follow minimize buttons: {e}"),
         }
@@ -362,7 +384,7 @@ impl Stage {
         if !self.watching_presses {
             return;
         }
-        if let Err(e) = caption::watch(self.input, false) {
+        if let Err(e) = crate::mouse::watch(self.input, false, false) {
             crate::warn!("dock still follows minimize buttons: {e}");
         }
         self.watching_presses = false;
@@ -485,7 +507,7 @@ impl Stage {
             return;
         }
         let key = p.key.clone();
-        let Some(start) = self.index_of(&key).filter(|&i| matches!(self.items[i].entry.kind, Kind::App | Kind::File)) else { return };
+        let Some(start) = self.index_of(&key).filter(|&i| matches!(self.items[i].entry.kind, Kind::App | Kind::File | Kind::Launchpad)) else { return };
         self.raise(start);
         self.drag = Some(Drag { key, out: false, u, v, start });
         unsafe { SetTimer(self.input, window::TIMER_DRAG, ESC_POLL_MS, None) };
@@ -495,8 +517,13 @@ impl Stage {
     fn make_room(&mut self, from: usize, u: f32) {
         let kind = self.items[from].entry.kind;
         let row = self.row();
+        let left = self.items.iter().position(|i| i.entry.kind == Kind::Separator).unwrap_or(self.items.len());
+        let group = |i: usize| match kind {
+            Kind::Launchpad => i < left,
+            _ => self.items[i].entry.kind == kind,
+        };
         let centers: Vec<(usize, f32)> =
-            layout::rest(&row.cells).iter().enumerate().filter(|&(i, _)| self.items[i].entry.kind == kind).map(|(i, r)| (i, row.start + (r.0 + r.1) / 2.0)).collect();
+            layout::rest(&row.cells).iter().enumerate().filter(|&(i, _)| group(i)).map(|(i, r)| (i, row.start + (r.0 + r.1) / 2.0)).collect();
         let to = place_in_group(&centers, from, u);
         if to == from {
             return;
@@ -516,10 +543,14 @@ impl Stage {
         } else {
             let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
             let slot = (!d.out).then(|| items::pin_slot(&entries, entry.kind, &d.key, i));
-            if entry.kind == Kind::File {
-                relocate(&mut self.cfg.files, entry.pin, entry.app.target, slot);
-            } else {
-                relocate(&mut self.cfg.pinned, entry.pin, entry.app, slot);
+            // An icon that leaves from before the Launchpad tile moves it one place left.
+            if let Some(at) = entries.iter().filter(|e| !(d.out && e.key == d.key)).position(|e| e.kind == Kind::Launchpad) {
+                self.cfg.launchpad_at = at;
+            }
+            match entry.kind {
+                Kind::Launchpad => {}
+                Kind::File => relocate(&mut self.cfg.files, entry.pin, entry.app.target, slot),
+                _ => relocate(&mut self.cfg.pinned, entry.pin, entry.app, slot),
             }
             if d.out {
                 self.items[i].grow = Spring::at(0.0);
@@ -710,6 +741,13 @@ fn open_with(app: &DockPin, paths: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_held_other_button_keeps_the_first_press() {
+        assert!(keeps_press(Button::Left, Button::Right, true));
+        assert!(!keeps_press(Button::Left, Button::Right, false));
+        assert!(!keeps_press(Button::Right, Button::Right, true));
+    }
 
     #[test]
     fn the_other_windows_line_up_behind_the_one_clicked() {

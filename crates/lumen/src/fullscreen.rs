@@ -139,6 +139,11 @@ pub(crate) fn desktop_is_foreground() -> bool {
     matches!(foreground_class().as_str(), "Progman" | "WorkerW")
 }
 
+/// Task View covers the screen but is Windows' own, so a corner can still close it.
+pub(crate) fn task_view_is_foreground() -> bool {
+    matches!(foreground_class().as_str(), "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame")
+}
+
 /// The window in front is someone else's, has no title bar and covers its whole monitor.
 fn foreground_covers_monitor() -> bool {
     unsafe {

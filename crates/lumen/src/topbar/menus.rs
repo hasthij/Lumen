@@ -68,6 +68,8 @@ pub struct Context {
     /// False on the desktop, where there is no window to act on.
     pub window: bool,
     pub zoomed: bool,
+    /// True while the Dock is on and has Launchpad.
+    pub launchpad: bool,
     /// The signed-in user's name.
     pub user: String,
     /// The open windows, front to back.
@@ -115,7 +117,7 @@ pub fn lines(menu: Menu, ctx: &Context) -> Vec<Line> {
     match menu {
         Menu::Logo => {
             let log_out = if ctx.user.is_empty() { "Log Out…".to_string() } else { format!("Log Out {}…", ctx.user) };
-            vec![
+            let mut lines = vec![
                 item("About This PC", "", Act::Open("ms-settings:about")),
                 Separator,
                 item("System Settings…", "", Act::Open("ms-settings:")),
@@ -132,7 +134,13 @@ pub fn lines(menu: Menu, ctx: &Context) -> Vec<Line> {
                 Separator,
                 item("Lock Screen", "Win+L", Act::Power(SystemCommand::Lock)),
                 item(log_out, "", Act::Power(SystemCommand::SignOut)),
-            ]
+            ];
+            if ctx.launchpad {
+                // Beside the Start Menu, the other way to every app.
+                let start = lines.iter().position(|l| matches!(l, Line::Item { label, .. } if label == "Start Menu"));
+                lines.insert(start.map_or(lines.len(), |i| i + 1), item("Launchpad", "", Act::App(Out::Launchpad)));
+            }
+            lines
         }
         Menu::App => vec![
             window_item(ctx, format!("Hide {}", ctx.app), "", Act::Minimize),
@@ -225,6 +233,13 @@ mod tests {
     use super::*;
 
     const ALL: [Menu; 8] = [Menu::Logo, Menu::App, Menu::File, Menu::Edit, Menu::View, Menu::Window, Menu::Help, Menu::Bar];
+
+    #[test]
+    fn the_logo_menu_offers_launchpad_only_when_it_is_available() {
+        assert!(!lines(Menu::Logo, &desktop()).iter().any(|l| matches!(l, Line::Item { label, .. } if label == "Launchpad")));
+        let ctx = Context { launchpad: true, ..desktop() };
+        assert_eq!(act(Menu::Logo, &ctx, "Launchpad"), Some(Act::App(Out::Launchpad)));
+    }
 
     fn desktop() -> Context {
         Context { app: "Desktop".into(), ..Context::default() }

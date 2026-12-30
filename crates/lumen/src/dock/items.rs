@@ -4,6 +4,7 @@ use super::config::{downloads_folder, DockConfig, DockPin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Launchpad,
     Start,
     Search,
     App,
@@ -135,6 +136,10 @@ pub fn build(cfg: &DockConfig, windows: &[Win], recents: &[DockPin]) -> Vec<Entr
     if cfg.show_running {
         out.extend(loose.iter().map(|(app, list)| Entry::app(app, None, list.clone())));
     }
+    // Its own tile, leftmost until the user drags it elsewhere.
+    if cfg.launchpad {
+        out.insert(cfg.launchpad_at.min(out.len()), Entry::new(Kind::Launchpad, "launchpad", "Launchpad"));
+    }
     if cfg.recents {
         let closed = |r: &&DockPin| pin_of(&cfg.pinned, r).is_none() && !loose.iter().any(|(a, _)| identity(a) == identity(r));
         let shown: Vec<Entry> = recents.iter().filter(closed).take(MAX_RECENTS).map(|r| Entry::app(r, None, Vec::new())).collect();
@@ -228,11 +233,21 @@ mod tests {
     #[test]
     fn built_in_icons_can_each_be_turned_off() {
         let all = build(&cfg(vec![app("a", "")]), &[], &[]);
-        assert_eq!(keys(&all), [Kind::Start, Kind::Search, Kind::App, Kind::Separator, Kind::Downloads, Kind::Tray, Kind::Bin, Kind::Clock]);
-        let c = DockConfig { start: false, tray: false, recycle_bin: false, downloads: false, ..cfg(vec![]) };
+        assert_eq!(keys(&all), [Kind::Launchpad, Kind::Start, Kind::Search, Kind::App, Kind::Separator, Kind::Downloads, Kind::Tray, Kind::Bin, Kind::Clock]);
+        let c = DockConfig { launchpad: false, start: false, tray: false, recycle_bin: false, downloads: false, ..cfg(vec![]) };
         assert_eq!(keys(&build(&c, &[], &[])), [Kind::Search, Kind::Separator, Kind::Clock]);
-        let c = DockConfig { start: false, search: false, clock: false, downloads: false, ..cfg(vec![]) };
+        let c = DockConfig { launchpad: false, start: false, search: false, clock: false, downloads: false, ..cfg(vec![]) };
         assert_eq!(keys(&build(&c, &[], &[])), [Kind::Tray, Kind::Bin], "no separator with nothing before it");
+    }
+
+    #[test]
+    fn the_launchpad_tile_is_leftmost_until_moved() {
+        let apps = vec![app("a", "")];
+        assert_eq!(keys(&build(&cfg(apps.clone()), &[], &[]))[0], Kind::Launchpad);
+        let moved = DockConfig { launchpad_at: 3, ..cfg(apps.clone()) };
+        assert_eq!(keys(&build(&moved, &[], &[]))[..4], [Kind::Start, Kind::Search, Kind::App, Kind::Launchpad]);
+        let past_the_end = DockConfig { launchpad_at: 99, ..cfg(apps) };
+        assert_eq!(keys(&build(&past_the_end, &[], &[]))[3], Kind::Launchpad);
     }
 
     #[test]
@@ -316,7 +331,8 @@ mod tests {
 
     #[test]
     fn a_drop_slot_counts_only_the_other_pins() {
-        let e = build(&cfg(vec![app("a", ""), app("b", ""), app("c", "")]), &[win(1, app("z", ""), false, 0)], &[]);
+        let c = DockConfig { launchpad: false, ..cfg(vec![app("a", ""), app("b", ""), app("c", "")]) };
+        let e = build(&c, &[win(1, app("z", ""), false, 0)], &[]);
         // start, search, a, b, c, z, ...
         assert_eq!(pin_slot(&e, e[2].kind, &e[2].key, 5), 2);
         assert_eq!(pin_slot(&e, e[5].kind, &e[5].key, 2), 0);

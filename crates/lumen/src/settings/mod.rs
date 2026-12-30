@@ -3,10 +3,11 @@
 //! sliders preview live while dragged and are saved when released.
 
 mod canvas;
+mod corners;
 mod dock;
 mod topbar;
 
-use windows::core::{w, Result, HSTRING};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR};
 use windows::Win32::Graphics::Gdi::*;
@@ -16,10 +17,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Config, TaskbarLook, PLUGIN_DEFAULTS};
+use crate::corners::detect::Corner;
 use crate::launcher::editor::Editor;
 use crate::launcher::item::Kind;
 use crate::theme::{self, Theme};
 use canvas::{rgba, white, Align, Canvas, Color, Font, Rect};
+use corners::CornerSlider;
 use dock::DockSlider;
 use topbar::TopSlider;
 
@@ -29,6 +32,8 @@ const W: f32 = 1100.0;
 const H: f32 = 780.0;
 /// Width of the icon rail.
 const SIDEBAR: f32 = 88.0;
+/// From one rail button to the next.
+const RAIL_STEP: f32 = 65.0;
 const CONTENT_W: f32 = 920.0;
 const CONTENT_X: f32 = SIDEBAR + (W - SIDEBAR - CONTENT_W) / 2.0;
 /// Title and subtitle; pages with tabs add `TABS_H` below.
@@ -89,6 +94,7 @@ pub enum Page {
     Taskbar,
     Dock,
     TopBar,
+    HotCorners,
     About,
 }
 
@@ -102,6 +108,7 @@ const PAGES: &[(Page, &str, char)] = &[
     (Page::Taskbar, "Window blur",'\u{E7C4}'),
     (Page::Dock, "Dock", '\u{E90E}'),
     (Page::TopBar, "Top bar", '\u{E700}'),
+    (Page::HotCorners, "Hot corners", '\u{E7C9}'),
     (Page::About, "About", '\u{E946}'),
 ];
 
@@ -118,6 +125,7 @@ impl Page {
             Page::Taskbar => &["General", "Looks"],
             Page::Dock => &["General", "Icons", "Windows", "Look"],
             Page::TopBar => &["General", "Look"],
+            Page::HotCorners => &["Corners", "Behaviour"],
             Page::About => &[],
         }
     }
@@ -193,6 +201,7 @@ enum Slider {
     TbFrost(Sit),
     Dock(DockSlider),
     Top(TopSlider),
+    Corner(CornerSlider),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -271,9 +280,17 @@ enum Hit {
     DockSwitch(&'static str),
     /// Which setting and its new value.
     DockChoice(&'static str, &'static str),
+    LaunchpadReset,
     TopBarSwitch(&'static str),
     /// Which setting and its new value.
     TopBarChoice(&'static str, &'static str),
+    CornerAction(Corner),
+    /// The corner and the key that must be held for it.
+    CornerModifier(Corner, &'static str),
+    CornerChooseFile(Corner),
+    CornerPaste(Corner),
+    CornerMonitors(&'static str),
+    CornerHint,
 }
 
 /// What the app should do after a settings interaction.
@@ -301,6 +318,7 @@ pub struct Status {
     pub hotkey_ok: bool,
     /// Mic mute, volume up, volume down.
     pub mic_hotkey_ok: [bool; 3],
+    pub launchpad_hotkey_ok: bool,
     /// How many skin windows are running.
     pub skins_running: usize,
     /// Per running skin: its path and a note about what Lumen can't draw yet (empty = all good).
@@ -416,7 +434,7 @@ impl Settings {
 
     /// Asks for a `.rmskin` package and unpacks it into the Skins folder.
     fn import_skin(&mut self) {
-        let Some(pkg) = (unsafe { pick_package(self.hwnd) }) else { return };
+        let Some(pkg) = (unsafe { pick_file(self.hwnd, w!("Import skin"), w!("Rainmeter skin package"), w!("*.rmskin")) }) else { return };
         let root = if self.status.skins_dir.is_empty() {
             crate::rainmeter::Install::locate().skins.unwrap_or_default()
         } else {
@@ -591,6 +609,7 @@ impl Settings {
             Slider::TbLight(s) => hsv_of(&self.look(s).color, [0.0; 3]).2,
             Slider::Dock(s) => s.position(&self.cfg.dock),
             Slider::Top(s) => s.position(&self.cfg.topbar),
+            Slider::Corner(s) => s.position(&self.cfg.hotcorners),
         }
         .clamp(0.0, 1.0)
     }
@@ -662,6 +681,7 @@ impl Settings {
             }
             Slider::Dock(s) => s.set(&mut self.cfg.dock, t),
             Slider::Top(s) => s.set(&mut self.cfg.topbar, t),
+            Slider::Corner(s) => s.set(&mut self.cfg.hotcorners, t),
         }
     }
 
@@ -702,6 +722,7 @@ impl Settings {
             Slider::ClockSat => "Saturation".into(),
             Slider::Dock(s) => s.label(&self.cfg.dock),
             Slider::Top(s) => s.label(&self.cfg.topbar),
+            Slider::Corner(s) => s.label(&self.cfg.hotcorners),
         }
     }
 
@@ -760,14 +781,32 @@ impl Settings {
                     "macnotif" => self.cfg.modules.macnotif = !self.cfg.modules.macnotif,
                     "dock" => self.cfg.modules.dock = !self.cfg.modules.dock,
                     "topbar" => self.cfg.modules.topbar = !self.cfg.modules.topbar,
+                    "hotcorners" => self.cfg.modules.hotcorners = !self.cfg.modules.hotcorners,
                     _ => {}
                 }
+                self.commit_config();
+            }
+            Hit::CornerAction(corner) => self.corner_pick_action(corner),
+            Hit::CornerModifier(corner, keys) => {
+                let c = self.cfg.hotcorners.corner_mut(corner);
+                c.modifiers = corners::toggle_modifier(&c.modifiers, keys);
+                self.commit_config();
+            }
+            Hit::CornerChooseFile(corner) => self.corner_choose_file(corner),
+            Hit::CornerPaste(corner) => self.corner_paste(corner),
+            Hit::CornerMonitors(screens) => {
+                self.cfg.hotcorners.monitors = screens.into();
+                self.commit_config();
+            }
+            Hit::CornerHint => {
+                self.cfg.hotcorners.show_hint = !self.cfg.hotcorners.show_hint;
                 self.commit_config();
             }
             Hit::DockSwitch(id) => {
                 dock::toggle(&mut self.cfg.dock, id);
                 self.commit_config();
             }
+            Hit::LaunchpadReset => self.reset_launchpad(),
             Hit::DockChoice(id, value) => {
                 dock::choose(&mut self.cfg.dock, id, value);
                 self.commit_config();
@@ -1110,7 +1149,11 @@ impl Settings {
             "mic_mute" => &mut self.cfg.island.mic_mute_hotkey,
             "mic_up" => &mut self.cfg.island.mic_up_hotkey,
             "mic_down" => &mut self.cfg.island.mic_down_hotkey,
-            _ => &mut self.cfg.launcher.hotkey,
+            "launchpad" => &mut self.cfg.dock.launchpad_hotkey,
+            _ => match corners::shortcut_corner(id) {
+                Some(corner) => &mut self.cfg.hotcorners.corner_mut(corner).target,
+                None => &mut self.cfg.launcher.hotkey,
+            },
         }
     }
 
@@ -1370,6 +1413,7 @@ impl Settings {
             Page::Taskbar => ("Window blur", "Taskbar, Start, Search and flyouts"),
             Page::Dock => ("Dock", "Mac-style dock for your apps and windows"),
             Page::TopBar => ("Top bar", "Mac-style menu bar with menus, clock and status"),
+            Page::HotCorners => ("Hot corners", "Rest the mouse in a corner of the screen to set something off"),
             Page::About => ("About", "Lumen"),
         };
         self.canvas.text(title, Rect::new(CONTENT_X, 28.0, CONTENT_W, 40.0), Font::Display, 30.0, 600, ink(TX), Align::Left);
@@ -1399,6 +1443,7 @@ impl Settings {
             Page::Taskbar => self.page_taskbar(top),
             Page::Dock => self.page_dock(top),
             Page::TopBar => self.page_topbar(top),
+            Page::HotCorners => self.page_corners(top),
             Page::About => self.page_about(top),
         };
         // A quick fade-in when the page changes: a veil in the window's own colour that thins out.
@@ -1425,7 +1470,7 @@ impl Settings {
         self.canvas.fill(mark, 9.0, rgba(0.0, 0.0, 0.0, 1.0));
         self.canvas.circle(mark.x + 16.0, mark.y + 16.0, 6.0, white(1.0));
         for (i, (page, name, glyph)) in PAGES.iter().enumerate() {
-            let r = Rect::new(8.0, 58.0 + i as f32 * 66.0, SIDEBAR - 16.0, 62.0);
+            let r = Rect::new(8.0, 56.0 + i as f32 * RAIL_STEP, SIDEBAR - 16.0, RAIL_STEP - 4.0);
             let selected = self.page == *page;
             let hovered = self.hover == Some(Hit::Nav(*page));
             if selected || hovered {
@@ -1623,7 +1668,7 @@ impl Settings {
     fn page_general(&mut self, mut y: f32) -> f32 {
         match self.tab() {
             0 => {
-                let modules: [(&'static str, &str, &str, bool); 7] = [
+                let modules: [(&'static str, &str, &str, bool); 8] = [
                     ("clock", "Skins", "Rainmeter skins on your desktop", self.cfg.modules.clock),
                     ("launcher", "Launcher", "PowerToys Run replacement", self.cfg.modules.launcher),
                     ("island", "Island", "Clipboard history and media dock", self.cfg.modules.island),
@@ -1631,6 +1676,7 @@ impl Settings {
                     ("taskbar", "Window blur", "Taskbar, Start, Search and flyouts", self.cfg.modules.taskbar),
                     ("dock", "Dock", "Mac-style dock for your apps", self.cfg.modules.dock),
                     ("topbar", "Top bar", "Mac-style menu bar with clock and status", self.cfg.modules.topbar),
+                    ("hotcorners", "Hot corners", "Actions from the corners of the screen", self.cfg.modules.hotcorners),
                 ];
                 for (id, name, desc, on) in modules {
                     y = self.toggle_card(y, name, desc, on, Hit::Module(id));
@@ -2382,20 +2428,19 @@ fn render(s: &mut Settings) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-/// Opens a file picker for `.rmskin` packages. `None` when cancelled.
-unsafe fn pick_package(owner: HWND) -> Option<String> {
-    use windows::core::w;
+/// Opens a file picker showing `pattern` first. `None` when cancelled.
+unsafe fn pick_file(owner: HWND, title: PCWSTR, kind: PCWSTR, pattern: PCWSTR) -> Option<String> {
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // already initialised is fine
     let d = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
     let f = [
-        COMDLG_FILTERSPEC { pszName: w!("Rainmeter skin package"), pszSpec: w!("*.rmskin") },
+        COMDLG_FILTERSPEC { pszName: kind, pszSpec: pattern },
         COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
     ];
     let _ = d.SetFileTypes(&f);
-    let _ = d.SetTitle(w!("Import skin"));
+    let _ = d.SetTitle(title);
     let _ = d.SetOptions(FOS_FORCEFILESYSTEM);
     d.Show(owner).ok()?;
     let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -2525,7 +2570,7 @@ mod tab_tests {
             QuitTtb RestoreTaskbar RestartExplorer TbMode( TbColor( TbCopy( Slider(TbOpacity( Slider(TbHue( Slider(TbLight( Slider(TbFrost( \
             Module(\"dock\") Module(\"topbar\") TopBarChoice(\"autohide\" TopBarChoice(\"style\" TopBarSwitch(\"menus\") TopBarSwitch(\"search\") TopBarSwitch(\"percent\") TopBarSwitch(\"blur\") Slider(Top(Opacity) Slider(Top(Hue) Slider(Top(Light) DockChoice(\"style\" DockChoice(\"position\" DockChoice(\"autohide\" DockChoice(\"effect\" \
             DockSwitch(\"magnify\") DockSwitch(\"reserve\") DockSwitch(\"taskbar\") DockSwitch(\"start\") DockSwitch(\"search\") DockSwitch(\"tray\") DockSwitch(\"bin\") DockSwitch(\"clock\") \
-            DockSwitch(\"running\") DockSwitch(\"recents\") DockSwitch(\"dots\") DockSwitch(\"labels\") DockSwitch(\"into_icon\") DockSwitch(\"click_minimizes\") DockSwitch(\"bounce\") DockSwitch(\"genie\") DockSwitch(\"blur\") \
+            DockSwitch(\"running\") DockSwitch(\"recents\") DockSwitch(\"dots\") DockSwitch(\"labels\") DockSwitch(\"into_icon\") DockSwitch(\"click_minimizes\") DockSwitch(\"bounce\") DockSwitch(\"genie\") DockSwitch(\"blur\") DockSwitch(\"lp_labels\") DockSwitch(\"lp_animate\") LaunchpadReset Slider(Dock(PadColumns) Slider(Dock(PadRows) Slider(Dock(PadIcon) Slider(Dock(PadBlur) Slider(Dock(PadDim) \
             Slider(Dock(Size) Slider(Dock(Magnification) Slider(Dock(Spread) Slider(Dock(Speed) Slider(Dock(EffectMs) Slider(Dock(Opacity) Slider(Dock(Radius) Slider(Dock(EdgeGap) Slider(Dock(Hue) Slider(Dock(Light)";
         let missing: Vec<&str> = expected.split_whitespace().filter(|e| !all.lines().any(|h| h.starts_with(e))).collect();
         assert!(missing.is_empty(), "not reachable: {missing:?}");
@@ -2564,6 +2609,15 @@ mod tab_tests {
             for (r, h) in &s.regions {
                 assert!(!matches!(h, Hit::Tab(_)) || r.x + r.w <= W - 16.0, "{page:?} {h:?}");
             }
+        }
+    }
+
+    #[test]
+    fn every_page_button_fits_in_the_rail() {
+        let mut s = window();
+        render(&mut s).expect("renders");
+        for (r, h) in &s.regions {
+            assert!(!matches!(h, Hit::Nav(_)) || r.y + r.h <= H - 4.0, "{h:?} ends at {}", r.y + r.h);
         }
     }
 

@@ -63,6 +63,24 @@ pub struct DockConfig {
     pub labels: bool,
     /// Resting the mouse on a running app shows its windows.
     pub hover_previews: bool,
+    /// The Launchpad tile; off turns Launchpad off altogether.
+    pub launchpad: bool,
+    /// Its place among the icons left of the recent apps.
+    pub launchpad_at: usize,
+    /// A shortcut that opens Launchpad from anywhere; empty for none.
+    pub launchpad_hotkey: String,
+    /// Launchpad's grid; a short screen shows at most four rows.
+    pub launchpad_columns: u32,
+    pub launchpad_rows: u32,
+    /// Percent of the standard icon.
+    pub launchpad_icon_size: u32,
+    pub launchpad_labels: bool,
+    /// Strength of the wallpaper's blur and darkening behind Launchpad, percent.
+    pub launchpad_blur: u32,
+    pub launchpad_dim: u32,
+    pub launchpad_animate: bool,
+    /// Counts the times the arrangement was reset, so the Dock reads it again.
+    pub launchpad_resets: u32,
     pub start: bool,
     pub search: bool,
     pub tray: bool,
@@ -115,6 +133,17 @@ impl Default for DockConfig {
             bounce: true,
             labels: true,
             hover_previews: true,
+            launchpad: true,
+            launchpad_at: 0,
+            launchpad_hotkey: String::new(),
+            launchpad_columns: 7,
+            launchpad_rows: 5,
+            launchpad_icon_size: 100,
+            launchpad_labels: true,
+            launchpad_blur: 50,
+            launchpad_dim: 25,
+            launchpad_animate: true,
+            launchpad_resets: 0,
             start: true,
             search: true,
             tray: true,
@@ -155,6 +184,11 @@ impl DockConfig {
         self.radius = self.radius.min(40);
         self.edge_gap = self.edge_gap.min(48);
         self.stack_files = self.stack_files.clamp(1, MOST_STACK_FILES);
+        self.launchpad_columns = self.launchpad_columns.clamp(4, 10);
+        self.launchpad_rows = self.launchpad_rows.clamp(3, 6);
+        self.launchpad_icon_size = self.launchpad_icon_size.clamp(60, 130);
+        self.launchpad_blur = self.launchpad_blur.min(100);
+        self.launchpad_dim = self.launchpad_dim.min(70);
         // It was once kept as an ordinary folder; the switch owns it now.
         self.files.retain(|f| !is_downloads(f));
         if crate::theme::parse_hex(&self.tint).is_none() {

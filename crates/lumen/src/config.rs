@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::dock::config::DockConfig;
+pub use crate::corners::config::HotCornersConfig;
+use crate::dock::config::DockConfig;
 
 /// The macOS-style bar along the top of the screen.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -71,6 +72,7 @@ pub struct Config {
     pub macnotif: MacNotifConfig,
     pub dock: DockConfig,
     pub topbar: TopBarConfig,
+    pub hotcorners: HotCornersConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +85,7 @@ pub struct Modules {
     pub macnotif: bool,
     pub dock: bool,
     pub topbar: bool,
+    pub hotcorners: bool,
 }
 
 /// MacNotif: Mac-style notification stack in a screen corner.
@@ -480,13 +483,14 @@ impl Default for Config {
             macnotif: MacNotifConfig::default(),
             dock: DockConfig::default(),
             topbar: TopBarConfig::default(),
+            hotcorners: HotCornersConfig::default(),
         }
     }
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { clock: true, launcher: true, taskbar: false, island: false, macnotif: false, dock: false, topbar: false }
+        Self { clock: true, launcher: true, taskbar: false, island: false, macnotif: false, dock: false, topbar: false, hotcorners: false }
     }
 }
 
@@ -642,6 +646,7 @@ impl Config {
                     cfg.island.clamp();
                     cfg.macnotif.clamp();
                     cfg.dock.clamp();
+                    cfg.hotcorners.clamp();
                     cfg.migrate_skins(&text);
                     cfg
                 }

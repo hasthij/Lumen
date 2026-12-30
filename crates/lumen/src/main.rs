@@ -7,13 +7,16 @@
 
 mod app;
 mod autostart;
+mod cache;
 mod clock;
 mod config;
+mod corners;
 mod dock;
 mod fullscreen;
 mod gfx;
 mod gridview;
 mod guard;
+mod mouse;
 mod movebar;
 mod icon;
 mod island;
@@ -152,6 +155,18 @@ fn main() {
             }
         }
     }
+    // `--launchpad-snapshot <out.bmp> [settings.toml]`: render Launchpad without showing it.
+    if let Some(i) = args.iter().position(|a| a == "--launchpad-snapshot") {
+        let out = args.get(i + 1).cloned().unwrap_or_else(|| "launchpad.bmp".into());
+        let cfg = args.get(i + 2).map_or_else(config::Config::load, |path| read_config(path));
+        match dock::launchpad_snapshot(cfg.dock) {
+            Ok((w, h, px)) => std::process::exit(write_bmp(&out, w, h, &px)),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    }
     // `--topbar`: only the top bar, next to a running Lumen, until standard input ends.
     if args.iter().any(|a| a == "--topbar") {
         topbar::stand_alone(&config::Config::load().topbar);
@@ -192,6 +207,7 @@ fn main() {
             "taskbar" => settings::Page::Taskbar,
             "dock" => settings::Page::Dock,
             "topbar" => settings::Page::TopBar,
+            "corners" | "hotcorners" => settings::Page::HotCorners,
             "launcher" => settings::Page::Launcher,
             "about" => settings::Page::About,
             _ => settings::Page::General,
@@ -200,7 +216,7 @@ fn main() {
         let cfg = config::Config::load();
         let status = settings::Status {
             hotkey_ok: true,
-            mic_hotkey_ok: [true; 3],
+            mic_hotkey_ok: [true; 3], launchpad_hotkey_ok: true,
             skins_running: 1,
             skin_notes: vec![(r"Summit\Time\Time.ini".to_string(), String::new())],
             memory_mb: 12.3,
@@ -260,6 +276,7 @@ fn main() {
         return;
     }
     let open_launcher = args.iter().any(|a| a == "--launcher");
+        let open_launchpad = args.iter().any(|a| a == "--launchpad");
     let open_settings = args.iter().any(|a| a == "--settings");
 
     unsafe {
@@ -277,7 +294,13 @@ fn main() {
                 let mut pid = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);
-                let msg = if open_launcher { app::WM_OPEN_LAUNCHER } else { app::WM_OPEN_SETTINGS };
+                let msg = if open_launchpad {
+                    app::WM_OPEN_LAUNCHPAD
+                } else if open_launcher {
+                    app::WM_OPEN_LAUNCHER
+                } else {
+                    app::WM_OPEN_SETTINGS
+                };
                 let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
             }
             return;

@@ -2,13 +2,14 @@
 
 use crate::reach_verb::Verb;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, BOOL, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_DELETE, VK_HOME, VK_LEFT, VK_LWIN, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW,
+    FindWindowExW, PostMessageW,
     GetForegroundWindow, GetWindowLongW, GWL_EXSTYLE, WS_EX_TOPMOST, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
@@ -86,6 +87,28 @@ fn command(target: &str, args: &str) -> (String, String) {
 pub fn open(target: &str, args: &str) {
     let (target, args) = command(target, args);
     shell::run(&Action::Open { target, args }, HWND::default());
+}
+
+/// As `open`, but `hwnd` gets `msg` when Windows could not start it.
+pub fn open_or_tell(target: &str, hwnd: HWND, msg: u32) {
+    let (target, args) = command(target, "");
+    let hwnd = hwnd.0 as isize;
+    let thread = std::thread::Builder::new().name("lumen-launch".into()).spawn(move || {
+        // Already initialised is fine.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        if shell::execute("open", &target, &args, None) {
+            return;
+        }
+        crate::warn!("could not start {target}");
+        if let Err(e) = unsafe { PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(0), LPARAM(0)) } {
+            crate::warn!("the Dock was not told: {e}");
+        }
+    });
+    if let Err(e) = thread {
+        crate::warn!("no thread to start an app from: {e}");
+    }
 }
 
 pub fn launch(app: &DockPin) {
@@ -191,9 +214,20 @@ fn chord(keys: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool)> {
 
 /// Sends `keys` held together to whatever has the focus.
 pub fn press_keys(keys: &[VIRTUAL_KEY]) {
+    send(chord(keys));
+}
+
+/// Lets go of keys that are being held down.
+pub fn release_keys(keys: &[VIRTUAL_KEY]) {
+    if !keys.is_empty() {
+        send(keys.iter().map(|&k| (k, true)).collect());
+    }
+}
+
+fn send(keys: Vec<(VIRTUAL_KEY, bool)>) {
     // These share their scan codes with the number pad and need telling apart.
     const EXTENDED: [VIRTUAL_KEY; 5] = [VK_LWIN, VK_LEFT, VK_RIGHT, VK_HOME, VK_DELETE];
-    let inputs: Vec<INPUT> = chord(keys)
+    let inputs: Vec<INPUT> = keys
         .into_iter()
         .map(|(vk, up)| {
             let extended = if EXTENDED.contains(&vk) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };

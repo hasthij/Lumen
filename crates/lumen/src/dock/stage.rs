@@ -14,6 +14,7 @@ use super::clicks::{self, Drag, FilesTarget, Press};
 use super::config::{DockConfig, DockPin};
 use super::geo::{Geo, BOUNCE};
 use super::items::{self, Entry, Kind, Win};
+use super::launchpad::{self, Launchpad};
 use super::layout::{self, Cell, Lens, Placed, Spring};
 use super::overlay::Overlay;
 use super::peek::Peek;
@@ -41,7 +42,7 @@ const LAUNCH_SECONDS: f32 = 8.0;
 /// A longer pause than this between frames is not animation time.
 const LONGEST_FRAME: f32 = 0.05;
 const WINDOWS_DELAY_MS: u32 = 60;
-const LARGEST_TEXTURE: i32 = 256;
+pub const LARGEST_TEXTURE: i32 = 256;
 const LABEL_CHARS: usize = 48;
 const LABEL_CACHE: usize = 64;
 const PRESSED: f32 = 0.55;
@@ -151,6 +152,8 @@ pub struct Stage {
     /// Every press of the mouse is being sent here, for minimize buttons.
     pub watching_presses: bool,
     previews: Previews,
+    /// Made when it is first opened.
+    pub launchpad: Option<Launchpad>,
     /// The windows of the app under the mouse, while they are on show.
     pub peek: Option<Peek>,
     /// The item whose windows show if the mouse stays on it.
@@ -203,6 +206,7 @@ impl Stage {
             overlay: Overlay::default(),
             watching_presses: false,
             previews: Previews::default(),
+            launchpad: None,
             peek: None,
             peek_pending: String::new(),
             still: apps::reduced_motion(),
@@ -233,6 +237,8 @@ impl Stage {
         self.brushes.clear();
         self.labels.clear();
         self.asked.clear();
+        // Its picture belongs to the old renderer.
+        self.launchpad = None;
         self.picture = None;
         match Renderer::new(self.display) {
             Ok(p) => self.picture = Some(p),
@@ -270,6 +276,7 @@ impl Stage {
         } else {
             self.refit();
         }
+        self.launchpad_desktop_changed();
         self.check_fullscreen(true);
     }
 
@@ -309,6 +316,17 @@ impl Stage {
     pub fn set_config(&mut self, cfg: DockConfig) {
         if cfg == self.cfg {
             return;
+        }
+        let pad = |c: &DockConfig| {
+            (c.launchpad, c.launchpad_columns, c.launchpad_rows, c.launchpad_icon_size, c.launchpad_labels, c.launchpad_blur, c.launchpad_dim, c.launchpad_animate, c.launchpad_resets)
+        };
+        if cfg.launchpad_resets != self.cfg.launchpad_resets {
+            if let Some(pad) = self.launchpad.as_mut() {
+                pad.forget();
+            }
+        }
+        if pad(&cfg) != pad(&self.cfg) {
+            self.launchpad = None;
         }
         let old = std::mem::replace(&mut self.cfg, cfg);
         let c = &self.cfg;
@@ -434,6 +452,7 @@ impl Stage {
         match e.kind {
             Kind::Start => "#start".into(),
             Kind::Search => "#search".into(),
+            Kind::Launchpad => "#launchpad".into(),
             Kind::Tray => "#tray".into(),
             Kind::Separator => "#separator".into(),
             Kind::Bin => format!("#bin:{}", self.bin_full),
@@ -494,6 +513,7 @@ impl Stage {
         Some(match e.kind {
             Kind::Start => p.icon(iw, ih, zoom, &|pen| pen.start(w)),
             Kind::Search => p.icon(iw, ih, zoom, &|pen| pen.search(w)),
+            Kind::Launchpad => p.icon(iw, ih, zoom, &|pen| pen.launchpad(w, p.ink() == crate::look::ink(false))),
             Kind::Tray => p.icon(iw, ih, zoom, &|pen| pen.tray(w)),
             Kind::Separator => p.picture(iw, ih, &|pen| pen.separator(w, h, !self.geo.upright(), p.ink())).map(Picture::flat),
             Kind::Clock => p.icon(iw, ih, zoom, &|pen| pen.clock(w, h, &self.clock)),
@@ -534,6 +554,10 @@ impl Stage {
         for d in done {
             match d {
                 Done::Icon { key, pixels } => {
+                    if let Some(id) = key.strip_prefix(launchpad::ICON_KEY) {
+                        self.launchpad_icon(id, pixels);
+                        continue;
+                    }
                     let Some(p) = self.picture.as_ref() else { continue };
                     let side = self.geo.icon;
                     let zoom = self.zoom();
@@ -691,6 +715,7 @@ impl Stage {
         self.watch_presses();
         self.previews.show(!full);
         if full {
+            self.hide_launchpad();
             self.peek_close();
             self.over = false;
             self.overlay.close();
@@ -750,6 +775,7 @@ impl Stage {
         self.labels.clear();
         self.asked.clear();
         // Built again on the next second.
+        self.launchpad = None;
         self.picture = None;
         self.previews.close();
         self.peek_close();
@@ -800,6 +826,7 @@ impl Stage {
         if self.fullscreen || self.picture.is_none() {
             return false;
         }
+        let pad = self.launchpad_frame(dt);
         let moving = self.advance(dt);
         let place = self.input_area();
         if place != self.input_rect {
@@ -811,7 +838,7 @@ impl Stage {
             return false;
         }
         let effect = self.overlay.frame(now);
-        moving || effect
+        moving || effect || pad
     }
 
     /// Puts the Dock where it rests, without the way in.
@@ -1132,6 +1159,10 @@ impl Stage {
             Event::FilesLeft => self.files_left(),
             Event::FilesDropped => self.files_dropped(),
             Event::Hotkey(id) => self.hotkey(id),
+            Event::Launchpad => self.toggle_launchpad(),
+            Event::Apps => self.launchpad_apps(),
+            Event::LaunchFailed => self.launch_failed(),
+            Event::Pad(pad) => self.launchpad_pad(pad),
             Event::Quit => {}
         }
     }

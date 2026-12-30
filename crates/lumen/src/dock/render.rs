@@ -60,7 +60,7 @@ pub struct Sprite {
 }
 
 impl Sprite {
-    fn new(comp: &Compositor, parent: &VisualCollection) -> Result<Self> {
+    pub(super) fn new(comp: &Compositor, parent: &VisualCollection) -> Result<Self> {
         let visual = comp.CreateSpriteVisual()?;
         visual.SetOpacity(0.0)?;
         parent.InsertAtTop(&visual)?;
@@ -240,6 +240,23 @@ impl Renderer {
     pub fn scene(&self, size: SizeInt32) -> Result<Visual> {
         self.stage.SetSize(Vector2 { X: size.Width as f32, Y: size.Height as f32 })?;
         self.stage.cast()
+    }
+
+    pub(super) fn compositor(&self) -> &Compositor {
+        &self.comp
+    }
+
+    /// A picture of its own on another window, sharing this one's drawing.
+    pub(super) fn target(&self, hwnd: HWND) -> Result<(DesktopWindowTarget, ContainerVisual)> {
+        let interop: ICompositorDesktopInterop = self.comp.cast()?;
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
+        let on: i32 = 1;
+        if let Err(e) = unsafe { DwmSetWindowAttribute(hwnd, USE_HOST_BACKDROP, &on as *const i32 as *const _, 4) } {
+            crate::warn!("no blur behind the window: {e}");
+        }
+        let root = self.comp.CreateContainerVisual()?;
+        target.SetRoot(&root)?;
+        Ok((target, root))
     }
 
     pub fn art(&self) -> &Art {

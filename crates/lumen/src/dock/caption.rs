@@ -4,54 +4,17 @@
 //! another in its place. The button acts when it is let go, so the press leaves time to turn that
 //! animation off.
 
-use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetCursorPos, GetSystemMetrics, SendMessageTimeoutW, WindowFromPoint, GA_ROOT, HTMINBUTTON, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    RI_MOUSE_RIGHT_BUTTON_UP, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_SWAPBUTTON, WM_NCHITTEST,
+    GetAncestor, GetCursorPos, GetWindowLongW, GetWindowRect, SendMessageTimeoutW, WindowFromPoint, GA_ROOT, GWL_STYLE, HTMINBUTTON, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NCHITTEST, WS_MINIMIZEBOX,
 };
 
-/// The mouse among the raw input devices: generic desktop page, mouse.
-const PAGE_GENERIC: u16 = 1;
-const USAGE_MOUSE: u16 = 2;
 /// A program that does not answer keeps its own animation.
 const ANSWER_MS: u32 = 50;
-
-/// Sends `window` every press of the mouse, wherever it happens, or stops doing so.
-pub fn watch(window: HWND, on: bool) -> Result<()> {
-    let device = RAWINPUTDEVICE {
-        usUsagePage: PAGE_GENERIC,
-        usUsage: USAGE_MOUSE,
-        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
-        hwndTarget: if on { window } else { HWND::default() },
-    };
-    unsafe { RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32) }
-}
-
-/// What a `WM_INPUT` message says of the main button: down, up, or nothing (the mouse moved).
-pub fn main_button(lp: LPARAM) -> Option<bool> {
-    let mut input = RAWINPUT::default();
-    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
-    let read = unsafe { GetRawInputData(HRAWINPUT(lp.0 as _), RID_INPUT, Some(&mut input as *mut _ as *mut _), &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32) };
-    if read == u32::MAX || read == 0 || input.header.dwType != RIM_TYPEMOUSE.0 {
-        return None;
-    }
-    let flags = u32::from(unsafe { input.data.mouse.Anonymous.Anonymous.usButtonFlags });
-    // Raw input counts the buttons as they are built, not as they are set up.
-    pressed(flags, unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0)
-}
-
-fn pressed(flags: u32, swapped: bool) -> Option<bool> {
-    let (down, up) = if swapped { (RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP) } else { (RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP) };
-    if flags & down != 0 {
-        Some(true)
-    } else if flags & up != 0 {
-        Some(false)
-    } else {
-        None
-    }
-}
+/// Minimize, maximize and close, as Windows draws them side by side.
+const NATIVE_BUTTONS: i32 = 3;
 
 /// The window whose minimize button is under the mouse.
 pub fn minimize_button_under_cursor() -> Option<isize> {
@@ -63,8 +26,41 @@ pub fn minimize_button_under_cursor() -> Option<isize> {
         return None;
     }
     // Some programs draw their title bar in a child that answers for the buttons.
-    let found = says_minimize(under, at) || (under != root && says_minimize(root, at));
+    let found = on_native_button(root, at).unwrap_or_else(|| says_minimize(under, at) || (under != root && says_minimize(root, at)));
     found.then_some(root.0 as isize)
+}
+
+/// For a title bar Windows draws itself: whether the mouse is on its minimize button. Such a window
+/// answers the hit test with the button sizes of old, one button off from what is on screen.
+/// None when the program draws its own.
+fn on_native_button(window: HWND, at: POINT) -> Option<bool> {
+    let (mut outer, mut buttons, mut client) = (RECT::default(), RECT::default(), POINT::default());
+    // SAFETY: plain out-parameters, the attribute one with the size passed.
+    unsafe {
+        GetWindowRect(window, &mut outer).ok()?;
+        DwmGetWindowAttribute(window, DWMWA_CAPTION_BUTTON_BOUNDS, std::ptr::from_mut(&mut buttons).cast(), std::mem::size_of::<RECT>() as u32).ok()?;
+        if !ClientToScreen(window, &mut client).as_bool() {
+            return None;
+        }
+    }
+    if !is_native(client.y - outer.top, buttons) {
+        return None;
+    }
+    let has_button = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32 & WS_MINIMIZEBOX.0 != 0;
+    Some(has_button && in_minimize_third(at, outer, buttons))
+}
+
+/// Windows draws the buttons when it says where they are and the program's own area starts below
+/// them. Programs with their own title bar reach up into that space.
+fn is_native(client_below_top: i32, buttons: RECT) -> bool {
+    buttons.right > buttons.left && client_below_top - buttons.top >= (buttons.bottom - buttons.top) / 2
+}
+
+/// `buttons` is counted from the corner of the window's `outer` rectangle.
+fn in_minimize_third(at: POINT, outer: RECT, buttons: RECT) -> bool {
+    let (x, y) = (at.x - outer.left, at.y - outer.top);
+    let right = buttons.left + (buttons.right - buttons.left) / NATIVE_BUTTONS;
+    (buttons.left..right).contains(&x) && (buttons.top..buttons.bottom).contains(&y)
 }
 
 fn says_minimize(window: HWND, at: POINT) -> bool {
@@ -82,13 +78,24 @@ fn packed(at: POINT) -> LPARAM {
 mod tests {
     use super::*;
 
+    /// Measured on a standard window: 700 wide at 610, its buttons from 507 to 692.
     #[test]
-    fn the_main_button_follows_the_swap_setting() {
-        assert_eq!(pressed(RI_MOUSE_LEFT_BUTTON_DOWN, false), Some(true));
-        assert_eq!(pressed(RI_MOUSE_LEFT_BUTTON_UP, false), Some(false));
-        assert_eq!(pressed(RI_MOUSE_RIGHT_BUTTON_DOWN, false), None);
-        assert_eq!(pressed(RI_MOUSE_RIGHT_BUTTON_DOWN, true), Some(true));
-        assert_eq!(pressed(0, false), None);
+    fn a_native_minimize_button_is_the_left_third_of_the_buttons() {
+        let outer = RECT { left: 610, top: 315, right: 1310, bottom: 765 };
+        let buttons = RECT { left: 507, top: 0, right: 692, bottom: 37 };
+        let on = |x, y| in_minimize_third(POINT { x, y }, outer, buttons);
+        assert!(on(1142, 333));
+        assert!(!on(1187, 333), "that is maximize, though the hit test calls it minimize");
+        assert!(!on(1116, 333));
+        assert!(!on(1142, 352), "below the title bar");
+    }
+
+    #[test]
+    fn only_buttons_above_the_programs_own_area_are_native() {
+        let buttons = RECT { left: 507, top: 0, right: 692, bottom: 37 };
+        assert!(is_native(31, buttons));
+        assert!(!is_native(0, buttons), "the program draws over the title bar");
+        assert!(!is_native(31, RECT::default()), "no buttons reported");
     }
 
     #[test]
